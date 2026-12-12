@@ -369,6 +369,54 @@ export const createOrderApi = async (orderData) => {
   }
 };
 
+export const initiatePaymentApi = async (payload) => {
+  try {
+    const response = await fetchWithTimeout(buildApiUrl('/payments/initiate'), {
+      method: 'POST',
+      headers: getAuthHeaders(),
+      body: JSON.stringify(payload)
+    }, 35000);
+    return await response.json();
+  } catch (error) {
+    return {
+      success: false,
+      isNetworkError: true,
+      message: error.isTimeout
+        ? 'Backend server is waking up. Please wait a moment and retry initiating payment.'
+        : 'Unable to initiate payment session. Please check your connection and retry.'
+    };
+  }
+};
+
+export const checkPaymentStatusApi = async (paymentId) => {
+  try {
+    const response = await fetchWithTimeout(buildApiUrl(`/payments/${encodeURIComponent(paymentId)}/status`), {
+      headers: getAuthHeaders()
+    }, 20000);
+    return await response.json();
+  } catch {
+    return { success: false, status: 'UNKNOWN' };
+  }
+};
+
+export const verifyPaymentApi = async (paymentId, transactionRef) => {
+  try {
+    const response = await fetchWithTimeout(buildApiUrl(`/payments/${encodeURIComponent(paymentId)}/verify`), {
+      method: 'POST',
+      headers: getAuthHeaders(),
+      body: JSON.stringify({ transactionRef })
+    }, 35000);
+    return await response.json();
+  } catch (error) {
+    return {
+      success: false,
+      message: error.isTimeout
+        ? 'Server is waking up. Please click Verify Payment again.'
+        : 'Unable to reach backend to verify payment. Please retry.'
+    };
+  }
+};
+
 export const updateOrderStatusApi = async (orderId, statusIndex, status) => {
   try {
     const response = await fetchWithTimeout(buildApiUrl(`/orders/${orderId}/status`), {

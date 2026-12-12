@@ -660,8 +660,15 @@ export default function Dashboard({ userRole = 'customer', onLogout, onSwitchRol
     return { success: false, message: res?.message || 'Unable to place order. Please check stock or retry.' };
   };
 
-  // Food delivery flow: right after order confirmation, jump to orders view and launch tracking!
-  const handleOrderSuccess = (confirmedOrder: any) => {
+  // Food delivery flow: right after order confirmation, sync menu stock & launch tracking!
+  const handleOrderSuccess = (confirmedOrder: any, updatedMenu?: any[]) => {
+    if (Array.isArray(updatedMenu) && updatedMenu.length > 0) {
+      setAllProducts(updatedMenu);
+      const outIds = updatedMenu
+        .filter((it: any) => it.isAvailable === false || (typeof it.stockQuantity === 'number' && it.stockQuantity <= 0))
+        .map((it: any) => it.id);
+      setOutOfStockItems(outIds);
+    }
     setPastOrders((prev: any[]) => [confirmedOrder, ...(Array.isArray(prev) ? prev : [])]);
     setIsCartOpen(false);
     setActivePanel('orders'); // Jump directly to Order Tracking view

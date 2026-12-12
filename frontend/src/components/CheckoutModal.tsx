@@ -1,11 +1,12 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useCallback } from 'react';
 import { 
   X, MapPin, Home, Briefcase, Plus, Minus, Trash2, Tag, Percent, 
   Heart, ShieldCheck, CheckCircle2, ChevronRight, ChevronDown, 
-  CreditCard, Wallet, QrCode, Timer, Clock, ArrowRight, Sparkles,
-  AlertCircle, Check
+  Wallet, QrCode, Timer, Clock, ArrowRight, Sparkles,
+  AlertCircle, Check, RotateCcw, Loader2, Smartphone, ExternalLink
 } from 'lucide-react';
 import VegBadge from './VegBadge';
+import { initiatePaymentApi, checkPaymentStatusApi, verifyPaymentApi } from '../services/api';
 
 interface Address {
   id: number;
@@ -39,11 +40,22 @@ interface CheckoutModalProps {
   onSelectAddress: (addrId: number) => void;
   onAddNewAddressModal: () => void;
   onPlaceOrder?: (order: any) => Promise<{ success: boolean; message?: string; order?: any }>;
-  onOrderSuccess: (order: any) => void;
+  onOrderSuccess: (order: any, updatedMenu?: any[]) => void;
   sahooMoneyBalance?: number;
   rewardPoints?: number;
   onDeductSahooMoney?: (amt: number) => void;
   onEarnRewardPoints?: (pts: number) => void;
+}
+
+interface ActivePaymentSession {
+  paymentId: string;
+  method: string;
+  channel: string;
+  amount: number;
+  merchantUpiId: string;
+  qrPayload: string;
+  status: 'PENDING' | 'PAID' | 'EXPIRED' | 'FAILED';
+  expiresAt: number;
 }
 
 export const CheckoutModal: React.FC<CheckoutModalProps> = ({
@@ -87,22 +99,19 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
   const [couponError, setCouponError] = useState<string>('');
   const [couponSuccessMsg, setCouponSuccessMsg] = useState<string>('');
 
-  // Payment method
-  const [paymentMethod, setPaymentMethod] = useState<string>('UPI'); // 'UPI', 'CARD', 'WALLET', 'NETBANKING', 'COD'
-  const [selectedUpiApp, setSelectedUpiApp] = useState<string>('Google Pay');
+  // Payment method ('QR_CODE', 'UPI', 'WALLET', 'NETBANKING', 'COD')
+  const [paymentMethod, setPaymentMethod] = useState<string>('QR_CODE');
+  const [selectedUpiApp, setSelectedUpiApp] = useState<string>('PhonePe');
   const [customUpiId, setCustomUpiId] = useState<string>('');
   const [isUpiVerified, setIsUpiVerified] = useState<boolean>(false);
-  const [showQrBox, setShowQrBox] = useState<boolean>(false);
-  const [qrTimer, setQrTimer] = useState<number>(300); // 5 mins
-
-  // Card details mock
-  const [cardNumber, setCardNumber] = useState<string>('');
-  const [cardExpiry, setCardExpiry] = useState<string>('');
-  const [cardCvv, setCardCvv] = useState<string>('');
-  const [cardHolder, setCardHolder] = useState<string>('');
+  const [qrTimer, setQrTimer] = useState<number>(300); // 5 mins = 300s
+  const [paymentSession, setPaymentSession] = useState<ActivePaymentSession | null>(null);
+  const [isInitiatingPayment, setIsInitiatingPayment] = useState<boolean>(false);
+  const [utrInput, setUtrInput] = useState<string>('');
+  const [qrImgFailed, setQrImgFailed] = useState<boolean>(false);
 
   // Wallet option
-  const [selectedWallet, setSelectedWallet] = useState<string>('Paytm');
+  const [selectedWallet, setSelectedWallet] = useState<string>('Paytm Wallet');
 
   // Net banking
   const [selectedBank, setSelectedBank] = useState<string>('State Bank of India');
@@ -111,17 +120,16 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
   const [isProcessing, setIsProcessing] = useState<boolean>(false);
   const [isSuccessScreen, setIsSuccessScreen] = useState<boolean>(false);
 
-  // QR Timer Countdown
+  // Reset modal transient payment session when closed
   useEffect(() => {
-    let timerId: any;
-    if (showQrBox && qrTimer > 0) {
-      timerId = setInterval(() => setQrTimer(prev => prev - 1), 1000);
-    } else if (qrTimer === 0 && showQrBox) {
-      setShowQrBox(false);
+    if (!isOpen) {
+      setPaymentSession(null);
+      setUtrInput('');
       setQrTimer(300);
+      setCheckoutError('');
+      setIsProcessing(false);
     }
-    return () => clearInterval(timerId);
-  }, [showQrBox, qrTimer]);
+  }, [isOpen]);
 
   if (!isOpen) return null;
 
@@ -226,42 +234,26 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
     return `${mins}:${secs < 10 ? '0' : ''}${secs}`;
   };
 
-  // Place order with real backend validation & stock deduction
-  const handlePlaceOrder = async () => {
-    if (cartData.length === 0 || isProcessing) return;
-
-    setCheckoutError('');
-    setIsProcessing(true);
-
-    const effectivePayMethod =
-      sahooMoneyApplied > 0 && finalPayable === 0 ? 'WALLET' : paymentMethod;
-
-    const paymentLabel = 
-      sahooMoneyApplied > 0 && finalPayable === 0 ? `Sahoo Money Wallet (₹${sahooMoneyApplied})` :
-      sahooMoneyApplied > 0 ? `Sahoo Money (₹${sahooMoneyApplied}) + ${paymentMethod}` :
-      paymentMethod === 'UPI' ? `UPI (${selectedUpiApp}${customUpiId ? ' - ' + customUpiId : ''})` :
-      paymentMethod === 'CARD' ? `Credit/Debit Card (${cardNumber ? 'Ending ' + cardNumber.slice(-4) : 'Card'})` :
-      paymentMethod === 'WALLET' ? `Wallet (${selectedWallet})` :
-      paymentMethod === 'NETBANKING' ? `Net Banking (${selectedBank})` :
-      'Cash on Delivery (COD)';
-
-    const txRef =
-      paymentMethod === 'UPI' ? (customUpiId || selectedUpiApp) :
-      paymentMethod === 'CARD' ? (cardNumber ? `CARD-${cardNumber.slice(-4)}` : 'CARD') :
-      paymentMethod === 'WALLET' ? selectedWallet :
-      paymentMethod === 'NETBANKING' ? selectedBank :
-      effectivePayMethod === 'WALLET' ? 'SAHOO-WALLET' : 'COD';
-
-    const paymentStatus =
-      effectivePayMethod === 'COD' && finalPayable > 0 ? 'Pending' : 'Paid';
-
+  // Build clean order payload for COD or online payment draft
+  const buildOrderDraft = useCallback((effectiveMethod: string, channelLabel: string, txRef = '') => {
     const orderId = `SS-${Math.floor(100000 + Math.random() * 900000)}`;
     const currentTime = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
     const fullAddress = `${currentAddress.address}, ${currentAddress.city} - ${currentAddress.pin}`;
     const deliveryNote = selectedInstructions.join(', ') + (customDeliveryNote ? ` (${customDeliveryNote})` : '');
+    let userIdentifier = '8763332962';
+    try {
+      userIdentifier = localStorage.getItem('userPhone') || '8763332962';
+    } catch {}
 
-    const newOrder = {
+    const paymentLabel =
+      sahooMoneyApplied > 0 && finalPayable === 0 ? `Sahoo Money Wallet (₹${sahooMoneyApplied})` :
+      sahooMoneyApplied > 0 ? `Sahoo Money (₹${sahooMoneyApplied}) + ${channelLabel}` :
+      effectiveMethod === 'COD' ? 'Cash on Delivery (COD)' :
+      channelLabel;
+
+    return {
       id: orderId,
+      userIdentifier,
       date: `Today, ${currentTime}`,
       rawDate: new Date().toISOString(),
       customerName: currentAddress.name || 'Customer',
@@ -293,20 +285,14 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
       total: finalPayable,
       sahooMoneyUsed: sahooMoneyApplied,
       pointsEarned: earnableRewardPoints,
-      statusIndex: 0, // 0: Order Confirmed, 1: Placed, 2: Shipped/Preparing, 3: Out for Delivery, 4: Delivered
-      steps: [
-        "Order Confirmed",
-        "Placed",
-        "Shipped/Preparing",
-        "Out for Delivery",
-        "Delivered"
-      ],
+      statusIndex: 0,
+      steps: ['Order Confirmed', 'Placed', 'Shipped/Preparing', 'Out for Delivery', 'Delivered'],
       payment: paymentLabel,
-      paymentMethod: effectivePayMethod,
+      paymentMethod: effectiveMethod,
       paymentDetails: {
-        paymentMethod: effectivePayMethod,
-        paymentStatus,
-        transactionRef: txRef,
+        paymentMethod: effectiveMethod,
+        paymentStatus: effectiveMethod === 'COD' && finalPayable > 0 ? 'Pending' : 'Paid',
+        transactionRef: txRef || (effectiveMethod === 'COD' ? 'COD' : ''),
         amount: finalPayable,
         walletAmountUsed: sahooMoneyApplied
       },
@@ -322,28 +308,34 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
       deliveryInstructions: deliveryNote,
       cookingInstruction: cookingInstruction || 'Pack securely in traditional sweet box',
       partner: {
-        name: "Ramesh Kumar",
-        phone: "+91 98612 34567",
+        name: 'Ramesh Kumar',
+        phone: '+91 98612 34567',
         rating: 4.9,
-        deliveries: "1,420+",
-        avatar: "https://images.unsplash.com/photo-1534528741775-53994a69daeb?w=150&auto=format&fit=crop&q=80",
-        badge: "Vaccinated • Mask & Sanitizer Checked"
+        deliveries: '1,420+',
+        avatar: 'https://images.unsplash.com/photo-1534528741775-53994a69daeb?w=150&auto=format&fit=crop&q=80',
+        badge: 'Vaccinated • Mask & Sanitizer Checked'
       },
       estimatedMinutes: 28
     };
+  }, [
+    cartData,
+    cookingInstruction,
+    currentAddress,
+    customDeliveryNote,
+    deliveryFee,
+    earnableRewardPoints,
+    finalPayable,
+    itemTotal,
+    platformFee,
+    sahooMoneyApplied,
+    selectedInstructions,
+    selectedTip,
+    totalDiscount
+  ]);
 
-    let savedOrder = newOrder;
-    if (onPlaceOrder) {
-      const result = await onPlaceOrder(newOrder);
-      if (!result || !result.success) {
-        setIsProcessing(false);
-        setCheckoutError(result?.message || 'Unable to place order. Please check stock or connection.');
-        return;
-      }
-      if (result.order) {
-        savedOrder = result.order;
-      }
-    }
+  const finalizeConfirmedOrder = useCallback((savedOrder: any, updatedMenu?: any[]) => {
+    if (isSuccessScreen) return;
+    setPaymentSession(prev => prev ? { ...prev, status: 'PAID' } : null);
 
     if (sahooMoneyApplied > 0 && onDeductSahooMoney) {
       onDeductSahooMoney(sahooMoneyApplied);
@@ -356,11 +348,191 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
     setIsSuccessScreen(true);
 
     setTimeout(() => {
-      onOrderSuccess(savedOrder);
+      onOrderSuccess(savedOrder, updatedMenu);
       onClearCart();
       setIsSuccessScreen(false);
+      setPaymentSession(null);
+      setUtrInput('');
       onClose();
     }, 1500);
+  }, [
+    earnableRewardPoints,
+    isSuccessScreen,
+    onClearCart,
+    onClose,
+    onDeductSahooMoney,
+    onEarnRewardPoints,
+    onOrderSuccess,
+    sahooMoneyApplied
+  ]);
+
+  // Initiate a 5-minute online payment / QR attempt on backend (NEVER confirms order early)
+  const startOnlinePaymentSession = useCallback(async (method: string, channel: string, customVpa = '') => {
+    if (cartData.length === 0 || isInitiatingPayment || finalPayable <= 0) return;
+
+    setCheckoutError('');
+    setIsInitiatingPayment(true);
+    setQrImgFailed(false);
+    setUtrInput('');
+
+    const draft = buildOrderDraft(method, channel);
+    const res = await initiatePaymentApi({
+      paymentMethod: method,
+      paymentChannel: channel,
+      upiId: customVpa,
+      amount: finalPayable,
+      orderDraft: draft
+    });
+
+    setIsInitiatingPayment(false);
+
+    if (!res?.success) {
+      setCheckoutError(res?.message || 'Unable to start payment session. Please check stock or retry.');
+      return;
+    }
+
+    const expMs = res.expiresAt ? new Date(res.expiresAt).getTime() : Date.now() + 5 * 60 * 1000;
+    setQrTimer(300);
+    setPaymentSession({
+      paymentId: res.paymentId,
+      method,
+      channel,
+      amount: res.amount ?? finalPayable,
+      merchantUpiId: res.merchantUpiId || '8763332962@ybl',
+      qrPayload: res.qrPayload || '',
+      status: 'PENDING',
+      expiresAt: expMs
+    });
+  }, [buildOrderDraft, cartData.length, finalPayable, isInitiatingPayment]);
+
+  // Auto-generate 5-minute QR Code when entering QR_CODE option
+  useEffect(() => {
+    if (
+      isOpen &&
+      checkoutStep === 'payment' &&
+      paymentMethod === 'QR_CODE' &&
+      finalPayable > 0 &&
+      !paymentSession &&
+      !isInitiatingPayment &&
+      !isSuccessScreen
+    ) {
+      startOnlinePaymentSession('QR_CODE', 'QR Code (UPI Scan)');
+    }
+  }, [isOpen, checkoutStep, paymentMethod, finalPayable, paymentSession, isInitiatingPayment, isSuccessScreen, startOnlinePaymentSession]);
+
+  // Live 5-minute countdown + 3-second polling for payment confirmation
+  useEffect(() => {
+    if (!paymentSession || paymentSession.status !== 'PENDING' || isSuccessScreen) return;
+
+    const tickId = setInterval(() => {
+      const secs = Math.max(0, Math.ceil((paymentSession.expiresAt - Date.now()) / 1000));
+      setQrTimer(secs);
+      if (secs <= 0) {
+        setPaymentSession(prev => prev ? { ...prev, status: 'EXPIRED' } : null);
+      }
+    }, 1000);
+
+    const pollId = setInterval(async () => {
+      const statusRes = await checkPaymentStatusApi(paymentSession.paymentId);
+      if (statusRes?.status === 'PAID' && statusRes?.order) {
+        finalizeConfirmedOrder(statusRes.order, statusRes.updatedMenu);
+      } else if (statusRes?.status === 'EXPIRED') {
+        setQrTimer(0);
+        setPaymentSession(prev => prev ? { ...prev, status: 'EXPIRED' } : null);
+      }
+    }, 3000);
+
+    return () => {
+      clearInterval(tickId);
+      clearInterval(pollId);
+    };
+  }, [paymentSession, isSuccessScreen, finalizeConfirmedOrder]);
+
+  // Immediate confirmation ONLY for COD or ₹0 remaining Sahoo Money Wallet
+  const handleConfirmImmediateOrder = async () => {
+    if (cartData.length === 0 || isProcessing) return;
+
+    const isZeroWallet = sahooMoneyApplied > 0 && finalPayable === 0;
+    const effectiveMethod = isZeroWallet ? 'WALLET_INTERNAL' : 'COD';
+    const channelLabel = isZeroWallet ? `Sahoo Money Wallet (₹${sahooMoneyApplied})` : 'Cash on Delivery (COD)';
+
+    setCheckoutError('');
+    setIsProcessing(true);
+
+    const orderDraft = buildOrderDraft(effectiveMethod, channelLabel, isZeroWallet ? 'SAHOO-WALLET' : 'COD');
+    let savedOrder = orderDraft;
+
+    if (onPlaceOrder) {
+      const result = await onPlaceOrder(orderDraft);
+      if (!result || !result.success) {
+        setIsProcessing(false);
+        setCheckoutError(result?.message || 'Unable to confirm order. Please check stock or connection.');
+        return;
+      }
+      if (result.order) {
+        savedOrder = result.order;
+      }
+    }
+
+    finalizeConfirmedOrder(savedOrder);
+  };
+
+  // Verify online payment (QR Code, UPI, Wallet gateway, Netbanking) after payment
+  const handleVerifyOnlinePayment = async () => {
+    if (!paymentSession || isProcessing) return;
+    if (paymentSession.status === 'EXPIRED' || qrTimer <= 0) {
+      setCheckoutError('This 5-minute payment session has expired. Please regenerate a fresh QR/payment session.');
+      return;
+    }
+
+    const cleanUtr = utrInput.trim();
+    if (cleanUtr.length < 6) {
+      setCheckoutError('Please enter your UPI Transaction ID / UTR Reference (min. 6 characters) after paying to verify.');
+      return;
+    }
+
+    setCheckoutError('');
+    setIsProcessing(true);
+
+    const verifyRes = await verifyPaymentApi(paymentSession.paymentId, cleanUtr);
+    setIsProcessing(false);
+
+    if (!verifyRes?.success || verifyRes.status !== 'PAID' || !verifyRes.order) {
+      if (verifyRes?.code === 'PAYMENT_EXPIRED') {
+        setQrTimer(0);
+        setPaymentSession(prev => prev ? { ...prev, status: 'EXPIRED' } : null);
+      }
+      setCheckoutError(verifyRes?.message || 'Payment not verified yet. Please check your UTR/Transaction ID and retry.');
+      return;
+    }
+
+    finalizeConfirmedOrder(verifyRes.order, verifyRes.updatedMenu);
+  };
+
+  // Sticky footer smart CTA handler
+  const handleBottomPaymentAction = () => {
+    if (sahooMoneyApplied > 0 && finalPayable === 0) {
+      handleConfirmImmediateOrder();
+      return;
+    }
+    if (paymentMethod === 'COD') {
+      handleConfirmImmediateOrder();
+      return;
+    }
+    if (paymentSession && paymentSession.status === 'PENDING') {
+      handleVerifyOnlinePayment();
+      return;
+    }
+    if (paymentSession && paymentSession.status === 'EXPIRED') {
+      startOnlinePaymentSession(paymentMethod, paymentMethod === 'QR_CODE' ? 'QR Code (UPI Scan)' : selectedUpiApp);
+      return;
+    }
+    const channelLabel =
+      paymentMethod === 'QR_CODE' ? 'QR Code (UPI Scan)' :
+      paymentMethod === 'UPI' ? `UPI (${customUpiId && isUpiVerified ? customUpiId : selectedUpiApp})` :
+      paymentMethod === 'WALLET' ? selectedWallet :
+      selectedBank;
+    startOnlinePaymentSession(paymentMethod, channelLabel, customUpiId);
   };
 
   return (
@@ -923,7 +1095,7 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
                 </div>
               </div>
 
-              {/* PAYMENT CATEGORY TABS */}
+              {/* PAYMENT CATEGORY TABS (Card option removed; QR Code 5-Min, UPI, Wallet, NetBanking, COD) */}
               <div className="bg-white rounded-2xl p-4 shadow-xs border border-gray-100 space-y-4">
                 <h4 className="text-xs font-black uppercase tracking-wider text-gray-800">
                   Choose Payment Method
@@ -931,17 +1103,20 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
 
                 <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
                   {[
-                    { id: 'UPI', label: 'UPI (Instant)', icon: '⚡' },
+                    { id: 'QR_CODE', label: 'QR Code (5-Min)', icon: '📷' },
+                    { id: 'UPI', label: 'UPI (PhonePe / GPay)', icon: '⚡' },
                     { id: 'WALLET', label: 'Sahoo Wallet & Apps', icon: '👛' },
-                    { id: 'CARD', label: 'Credit / Debit Card', icon: '💳' },
                     { id: 'NETBANKING', label: 'Net Banking', icon: '🏛️' },
                     { id: 'COD', label: 'Cash on Delivery', icon: '💵' }
                   ].map(m => (
                     <button
                       key={m.id}
+                      type="button"
                       onClick={() => {
                         setPaymentMethod(m.id);
-                        setShowQrBox(false);
+                        setPaymentSession(null);
+                        setCheckoutError('');
+                        setUtrInput('');
                       }}
                       className={`p-3 rounded-2xl border text-left transition cursor-pointer ${
                         paymentMethod === m.id
@@ -957,284 +1132,457 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
                   ))}
                 </div>
 
-                {/* --- 1. UPI SECTION --- */}
-                {paymentMethod === 'UPI' && (
-                  <div className="border-t pt-4 space-y-4">
-                    <div>
-                      <p className="text-xs font-extrabold text-gray-700 mb-2">Select Preferred UPI App:</p>
-                      <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
-                        {['Google Pay (GPay)', 'PhonePe', 'Paytm', 'Amazon Pay'].map(app => (
+                {/* --- 1. DEDICATED 5-MINUTE QR CODE PAYMENT SECTION --- */}
+                {paymentMethod === 'QR_CODE' && (
+                  <div className="border-t pt-4 space-y-3">
+                    {finalPayable === 0 ? (
+                      <div className="p-4 bg-emerald-50 border border-emerald-200 rounded-2xl text-center space-y-2">
+                        <p className="text-xs font-black text-emerald-900">✓ Fully covered by Sahoo Money Wallet (₹0 payable)</p>
+                        <button
+                          type="button"
+                          onClick={handleConfirmImmediateOrder}
+                          disabled={isProcessing}
+                          className="w-full py-3 bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-black rounded-xl cursor-pointer"
+                        >
+                          Confirm Order Instantly
+                        </button>
+                      </div>
+                    ) : isInitiatingPayment ? (
+                      <div className="p-8 bg-amber-50/50 border border-amber-200 rounded-2xl flex flex-col items-center justify-center space-y-2">
+                        <Loader2 className="w-7 h-7 animate-spin text-orange-600" />
+                        <p className="text-xs font-black text-gray-800">Generating Secure 5-Minute Payment QR Code...</p>
+                      </div>
+                    ) : paymentSession?.status === 'EXPIRED' ? (
+                      <div className="p-5 bg-rose-50 border-2 border-rose-200 rounded-2xl text-center space-y-3">
+                        <div className="w-12 h-12 rounded-full bg-rose-100 text-rose-600 flex items-center justify-center mx-auto">
+                          <Clock className="w-6 h-6" />
+                        </div>
+                        <div>
+                          <h5 className="text-sm font-black text-rose-900">QR Code Expired (05:00 Elapsed)</h5>
+                          <p className="text-[11px] text-rose-700 mt-1">
+                            Payment was not completed within 5 minutes, so no order was placed. Generate a fresh QR code or switch payment method.
+                          </p>
+                        </div>
+                        <div className="flex flex-col sm:flex-row gap-2">
                           <button
-                            key={app}
-                            onClick={() => {
-                              setSelectedUpiApp(app);
-                              setShowQrBox(false);
-                            }}
-                            className={`p-2.5 rounded-xl border text-xs font-black text-center transition cursor-pointer ${
-                              selectedUpiApp === app && !showQrBox
-                                ? 'bg-orange-500 border-orange-500 text-white shadow-xs'
-                                : 'bg-gray-50 border-gray-200 text-gray-700 hover:bg-gray-100'
-                            }`}
+                            type="button"
+                            onClick={() => startOnlinePaymentSession('QR_CODE', 'QR Code (UPI Scan)')}
+                            className="flex-1 py-2.5 px-3 bg-orange-500 hover:bg-orange-600 text-white text-xs font-black rounded-xl cursor-pointer flex items-center justify-center space-x-1.5"
                           >
-                            {app}
+                            <RotateCcw className="w-3.5 h-3.5" />
+                            <span>Regenerate Fresh 5-Min QR</span>
                           </button>
-                        ))}
-                      </div>
-
-                      {/* Pay via selected app button */}
-                      {!showQrBox && (
-                        <button
-                          type="button"
-                          onClick={handlePlaceOrder}
-                          disabled={isProcessing}
-                          className="w-full mt-3 py-3 px-4 bg-emerald-600 hover:bg-emerald-700 active:scale-95 text-white font-black text-xs rounded-xl shadow-md flex items-center justify-center space-x-2 transition cursor-pointer"
-                        >
-                          <CheckCircle2 className="w-4 h-4" />
-                          <span>Pay ₹{finalPayable} via {selectedUpiApp} & Confirm Order</span>
-                        </button>
-                      )}
-                    </div>
-
-                    {/* Or Dynamic QR Code */}
-                    <div className="p-3 bg-amber-50/60 rounded-2xl border border-amber-200 flex items-center justify-between">
-                      <div className="flex items-center space-x-2.5">
-                        <QrCode className="w-5 h-5 text-amber-700" />
-                        <div>
-                          <p className="text-xs font-black text-gray-900">Scan Dynamic UPI QR Code</p>
-                          <p className="text-[10px] text-gray-600">Scan using GPay, PhonePe, Paytm or any UPI app</p>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setPaymentMethod('COD');
+                              setPaymentSession(null);
+                              setCheckoutError('');
+                            }}
+                            className="flex-1 py-2.5 px-3 bg-black hover:bg-gray-800 text-amber-400 text-xs font-black rounded-xl cursor-pointer"
+                          >
+                            Switch to Cash on Delivery
+                          </button>
                         </div>
                       </div>
-                      <button
-                        onClick={() => setShowQrBox(!showQrBox)}
-                        className={`px-3 py-1.5 text-xs font-black rounded-xl transition cursor-pointer ${
-                          showQrBox ? 'bg-amber-700 text-white' : 'bg-white border border-amber-300 text-amber-800'
-                        }`}
-                      >
-                        {showQrBox ? 'Hide QR' : 'Show Live QR'}
-                      </button>
-                    </div>
-
-                    {showQrBox && (
-                      <div className="bg-white p-4 rounded-2xl border-2 border-dashed border-amber-400 text-center space-y-3">
-                        <div className="inline-flex items-center space-x-1.5 bg-amber-100 text-amber-900 px-3 py-1 rounded-full text-xs font-black">
-                          <Timer className="w-3.5 h-3.5 animate-spin" />
-                          <span>Expires in: {formatTimer(qrTimer)}</span>
+                    ) : paymentSession ? (
+                      <div className="bg-amber-50/40 p-4 rounded-2xl border-2 border-dashed border-amber-400 text-center space-y-3">
+                        <div className="flex items-center justify-between">
+                          <span className="inline-flex items-center space-x-1.5 bg-amber-100 text-amber-950 px-3 py-1 rounded-full text-xs font-black">
+                            <Timer className="w-3.5 h-3.5 text-orange-600" />
+                            <span>Expires in {formatTimer(qrTimer)}</span>
+                          </span>
+                          <span className="inline-flex items-center space-x-1 text-[10px] font-black text-emerald-700 bg-emerald-50 px-2.5 py-1 rounded-full border border-emerald-200">
+                            <Loader2 className="w-3 h-3 animate-spin" />
+                            <span>Checking payment status...</span>
+                          </span>
                         </div>
-                        <div className="w-44 h-44 bg-gray-50 p-3 mx-auto rounded-2xl border shadow-inner flex flex-col items-center justify-center">
-                          <QrCode className="w-36 h-36 text-gray-900" />
+
+                        <div className="w-48 h-48 bg-white p-2.5 mx-auto rounded-2xl border shadow-sm flex flex-col items-center justify-center">
+                          {!qrImgFailed && paymentSession.qrPayload ? (
+                            <img
+                              src={`https://api.qrserver.com/v1/create-qr-code/?size=200x200&data=${encodeURIComponent(paymentSession.qrPayload)}`}
+                              alt="Sahoo Sweets Payment QR Code"
+                              onError={() => setQrImgFailed(true)}
+                              className="w-40 h-40 object-contain"
+                            />
+                          ) : (
+                            <div className="flex flex-col items-center justify-center space-y-1">
+                              <QrCode className="w-32 h-32 text-gray-900" />
+                              <span className="text-[9px] font-mono text-gray-500">{paymentSession.merchantUpiId}</span>
+                            </div>
+                          )}
                         </div>
-                        <p className="text-[11px] font-extrabold text-gray-700">
-                          Scan & Pay ₹{finalPayable} to <span className="text-orange-600 font-black">sahoosweets@upi</span>
-                        </p>
-                        <button
-                          type="button"
-                          onClick={handlePlaceOrder}
-                          disabled={isProcessing}
-                          className="w-full py-2.5 px-4 bg-emerald-600 hover:bg-emerald-700 active:scale-95 text-white font-black text-xs rounded-xl shadow-md flex items-center justify-center space-x-2 transition cursor-pointer"
-                        >
-                          <CheckCircle2 className="w-4 h-4" />
-                          <span>Simulate Payment Success (Testing)</span>
-                        </button>
-                      </div>
-                    )}
 
-                    {/* Custom UPI ID */}
-                    <div className="space-y-1.5">
-                      <label className="text-[11px] font-bold text-gray-600 uppercase">Or Enter UPI ID (VPA):</label>
-                      <div className="flex space-x-2">
-                        <input
-                          type="text"
-                          value={customUpiId}
-                          onChange={e => {
-                            setCustomUpiId(e.target.value);
-                            setIsUpiVerified(false);
-                          }}
-                          placeholder="e.g. mobile@oksbi, user@paytm"
-                          className="flex-1 text-xs px-3 py-2 border border-gray-200 rounded-xl focus:outline-none focus:border-orange-500 font-bold"
-                        />
-                        <button
-                          onClick={() => {
-                            if (customUpiId.includes('@')) {
-                              setIsUpiVerified(true);
-                            } else {
-                              alert('Please enter a valid UPI ID (e.g. yourname@okhdfcbank)');
-                            }
-                          }}
-                          className={`px-3 py-2 rounded-xl text-xs font-black transition cursor-pointer ${
-                            isUpiVerified ? 'bg-emerald-600 text-white' : 'bg-gray-100 text-gray-700 hover:bg-gray-200'
-                          }`}
-                        >
-                          {isUpiVerified ? 'Verified ✓' : 'Verify'}
-                        </button>
-                      </div>
-                      {isUpiVerified && (
-                        <p className="text-[11px] text-emerald-600 font-bold">✓ UPI ID is valid & ready for 1-click checkout</p>
-                      )}
-                    </div>
-                  </div>
-                )}
+                        <div className="space-y-1">
+                          <p className="text-xs font-black text-gray-900">
+                            Scan with PhonePe, GPay, Paytm or BHIM to pay <span className="text-orange-600">₹{paymentSession.amount}</span>
+                          </p>
+                          <p className="text-[11px] text-gray-600 font-semibold">
+                            UPI ID: <span className="font-mono font-black text-gray-900">{paymentSession.merchantUpiId}</span> • Ref: <span className="font-mono text-[10px]">{paymentSession.paymentId}</span>
+                          </p>
+                        </div>
 
-                {/* --- 2. CARDS SECTION --- */}
-                {paymentMethod === 'CARD' && (
-                  <div className="border-t pt-4 space-y-3">
-                    <div className="flex items-center justify-between text-xs font-bold text-gray-500">
-                      <span>Credit / Debit Card</span>
-                      <div className="flex space-x-1.5 text-[10px] font-black text-gray-400">
-                        <span className="px-1.5 py-0.5 bg-gray-100 rounded">VISA</span>
-                        <span className="px-1.5 py-0.5 bg-gray-100 rounded">Mastercard</span>
-                        <span className="px-1.5 py-0.5 bg-gray-100 rounded">RuPay</span>
-                      </div>
-                    </div>
+                        {paymentSession.qrPayload && (
+                          <a
+                            href={paymentSession.qrPayload}
+                            className="inline-flex items-center space-x-1 text-[11px] font-black text-orange-600 hover:underline"
+                          >
+                            <ExternalLink className="w-3.5 h-3.5" />
+                            <span>Open Directly in Installed UPI App</span>
+                          </a>
+                        )}
 
-                    <input
-                      type="text"
-                      maxLength={19}
-                      value={cardNumber}
-                      onChange={e => setCardNumber(e.target.value)}
-                      placeholder="Card Number (XXXX XXXX XXXX XXXX)"
-                      className="w-full text-xs p-2.5 border border-gray-200 rounded-xl focus:outline-none focus:border-orange-500 font-mono"
-                    />
-
-                    <div className="grid grid-cols-2 gap-2">
-                      <input
-                        type="text"
-                        maxLength={5}
-                        value={cardExpiry}
-                        onChange={e => setCardExpiry(e.target.value)}
-                        placeholder="MM / YY"
-                        className="text-xs p-2.5 border border-gray-200 rounded-xl focus:outline-none focus:border-orange-500 font-mono"
-                      />
-                      <input
-                        type="password"
-                        maxLength={4}
-                        value={cardCvv}
-                        onChange={e => setCardCvv(e.target.value)}
-                        placeholder="CVV (3 or 4 digits)"
-                        className="text-xs p-2.5 border border-gray-200 rounded-xl focus:outline-none focus:border-orange-500 font-mono"
-                      />
-                    </div>
-
-                    <input
-                      type="text"
-                      value={cardHolder}
-                      onChange={e => setCardHolder(e.target.value)}
-                      placeholder="Name on Card"
-                      className="w-full text-xs p-2.5 border border-gray-200 rounded-xl focus:outline-none focus:border-orange-500 font-medium"
-                    />
-
-                    <button
-                      type="button"
-                      onClick={handlePlaceOrder}
-                      disabled={isProcessing}
-                      className="w-full mt-2 py-3 px-4 bg-emerald-600 hover:bg-emerald-700 active:scale-95 text-white font-black text-xs rounded-xl shadow-md flex items-center justify-center space-x-2 transition cursor-pointer"
-                    >
-                      <CheckCircle2 className="w-4 h-4" />
-                      <span>Pay ₹{finalPayable} via Card & Confirm Order</span>
-                    </button>
-                  </div>
-                )}
-
-                {/* --- 3. WALLETS --- */}
-                {paymentMethod === 'WALLET' && (
-                  <div className="border-t pt-4 space-y-3">
-                    {/* Sahoo Money Wallet direct pay card */}
-                    <div className="p-3.5 rounded-2xl border-2 bg-orange-50/70 border-orange-300 flex items-center justify-between">
-                      <div className="flex items-center space-x-2.5">
-                        <span className="text-xl">👛</span>
-                        <div>
-                          <p className="text-xs font-black text-gray-900">Sahoo Money Wallet</p>
-                          <p className="text-[10px] text-gray-600">Available Balance: ₹{sahooMoneyBalance.toFixed(2)}</p>
+                        <div className="pt-2 border-t border-amber-200/80 space-y-2 text-left">
+                          <label className="block text-[10px] font-black uppercase text-gray-700">
+                            Enter 12-Digit UPI Ref / UTR Number after paying:
+                          </label>
+                          <div className="flex space-x-2">
+                            <input
+                              type="text"
+                              value={utrInput}
+                              onChange={e => {
+                                setUtrInput(e.target.value);
+                                if (checkoutError) setCheckoutError('');
+                              }}
+                              placeholder="e.g. 432198765432 (UPI UTR)"
+                              className="flex-1 text-xs px-3 py-2.5 bg-white border border-gray-300 rounded-xl focus:outline-none focus:border-orange-500 font-mono font-bold"
+                            />
+                            <button
+                              type="button"
+                              onClick={handleVerifyOnlinePayment}
+                              disabled={isProcessing}
+                              className="px-4 py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-black rounded-xl shadow cursor-pointer disabled:opacity-50"
+                            >
+                              {isProcessing ? 'Verifying...' : 'Verify & Confirm'}
+                            </button>
+                          </div>
                         </div>
                       </div>
+                    ) : (
                       <button
                         type="button"
-                        onClick={() => {
-                          setUseSahooMoney(true);
-                          handlePlaceOrder();
-                        }}
-                        disabled={isProcessing || sahooMoneyBalance <= 0}
-                        className="px-3 py-1.5 bg-orange-500 hover:bg-orange-600 text-white font-black text-xs rounded-xl shadow-xs transition cursor-pointer disabled:opacity-40"
+                        onClick={() => startOnlinePaymentSession('QR_CODE', 'QR Code (UPI Scan)')}
+                        className="w-full py-3 bg-orange-500 hover:bg-orange-600 text-white font-black text-xs rounded-xl cursor-pointer"
                       >
-                        1-Click Pay
+                        Generate 5-Minute Payment QR Code (₹{finalPayable})
                       </button>
-                    </div>
-
-                    <p className="text-xs font-bold text-gray-700">Or Select Wallet Partner:</p>
-                    {['Amazon Pay Balance', 'Paytm Wallet', 'PhonePe Wallet', 'MobiKwik'].map(w => (
-                      <div
-                        key={w}
-                        onClick={() => setSelectedWallet(w)}
-                        className={`p-3 rounded-xl border text-xs font-black cursor-pointer transition flex items-center justify-between ${
-                          selectedWallet === w
-                            ? 'bg-orange-50 border-orange-400 text-orange-900'
-                            : 'bg-white border-gray-200 text-gray-700 hover:bg-gray-50'
-                        }`}
-                      >
-                        <span>{w}</span>
-                        {selectedWallet === w && <Check className="w-4 h-4 text-orange-600" />}
-                      </div>
-                    ))}
-
-                    <button
-                      type="button"
-                      onClick={handlePlaceOrder}
-                      disabled={isProcessing}
-                      className="w-full mt-2 py-3 px-4 bg-emerald-600 hover:bg-emerald-700 active:scale-95 text-white font-black text-xs rounded-xl shadow-md flex items-center justify-center space-x-2 transition cursor-pointer"
-                    >
-                      <CheckCircle2 className="w-4 h-4" />
-                      <span>Pay ₹{finalPayable} via {selectedWallet} & Confirm Order</span>
-                    </button>
+                    )}
                   </div>
                 )}
 
-                {/* --- 4. NET BANKING --- */}
-                {paymentMethod === 'NETBANKING' && (
-                  <div className="border-t pt-4 space-y-2">
-                    <p className="text-xs font-bold text-gray-700">Popular Banks:</p>
-                    <div className="grid grid-cols-2 gap-2">
-                      {['State Bank of India', 'HDFC Bank', 'ICICI Bank', 'Axis Bank', 'Kotak Bank', 'Punjab National Bank'].map(b => (
+                {/* --- 2. UPI APPS & UPI ID SECTION (With Real Verification Before Confirm) --- */}
+                {paymentMethod === 'UPI' && (
+                  <div className="border-t pt-4 space-y-4">
+                    {paymentSession && paymentSession.method === 'UPI' ? (
+                      paymentSession.status === 'EXPIRED' ? (
+                        <div className="p-4 bg-rose-50 border border-rose-200 rounded-2xl text-center space-y-2.5">
+                          <p className="text-xs font-black text-rose-900">UPI Payment Request Expired (05:00 elapsed)</p>
+                          <button
+                            type="button"
+                            onClick={() => startOnlinePaymentSession('UPI', `UPI (${customUpiId && isUpiVerified ? customUpiId : selectedUpiApp})`, customUpiId)}
+                            className="w-full py-2.5 bg-orange-500 text-white text-xs font-black rounded-xl cursor-pointer"
+                          >
+                            Retry UPI Payment
+                          </button>
+                        </div>
+                      ) : (
+                        <div className="p-4 bg-orange-50/50 border-2 border-orange-300 rounded-2xl space-y-3">
+                          <div className="flex items-center justify-between">
+                            <div className="flex items-center space-x-2">
+                              <Smartphone className="w-4 h-4 text-orange-600" />
+                              <span className="text-xs font-black text-gray-900">Complete Payment on {paymentSession.channel}</span>
+                            </div>
+                            <span className="text-xs font-black bg-amber-100 text-amber-900 px-2.5 py-0.5 rounded-full">
+                              ⏱ {formatTimer(qrTimer)}
+                            </span>
+                          </div>
+                          <p className="text-[11px] text-gray-600">
+                            Pay <strong>₹{paymentSession.amount}</strong> to <strong className="font-mono text-gray-900">{paymentSession.merchantUpiId}</strong>. Order confirms only after payment verification.
+                          </p>
+                          {paymentSession.qrPayload && (
+                            <a
+                              href={paymentSession.qrPayload}
+                              className="w-full py-2.5 px-4 bg-black hover:bg-gray-800 text-amber-400 font-black text-xs rounded-xl flex items-center justify-center space-x-1.5"
+                            >
+                              <ExternalLink className="w-3.5 h-3.5" />
+                              <span>Launch {paymentSession.channel} App to Pay ₹{paymentSession.amount}</span>
+                            </a>
+                          )}
+                          <div className="space-y-1.5">
+                            <label className="block text-[10px] font-black uppercase text-gray-700">
+                              Enter UPI Transaction ID / UTR after payment:
+                            </label>
+                            <div className="flex space-x-2">
+                              <input
+                                type="text"
+                                value={utrInput}
+                                onChange={e => {
+                                  setUtrInput(e.target.value);
+                                  if (checkoutError) setCheckoutError('');
+                                }}
+                                placeholder="Enter 12-digit UTR / Ref ID"
+                                className="flex-1 text-xs px-3 py-2 bg-white border border-gray-300 rounded-xl font-mono font-bold focus:outline-none focus:border-orange-500"
+                              />
+                              <button
+                                type="button"
+                                onClick={handleVerifyOnlinePayment}
+                                disabled={isProcessing}
+                                className="px-4 py-2 bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-black rounded-xl cursor-pointer disabled:opacity-50"
+                              >
+                                {isProcessing ? 'Verifying...' : 'Verify & Place Order'}
+                              </button>
+                            </div>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => setPaymentSession(null)}
+                            className="text-[11px] font-bold text-gray-500 hover:text-gray-800 cursor-pointer"
+                          >
+                            ← Change UPI App / Method
+                          </button>
+                        </div>
+                      )
+                    ) : (
+                      <>
+                        <div>
+                          <p className="text-xs font-extrabold text-gray-700 mb-2">Select Preferred UPI App:</p>
+                          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                            {['PhonePe', 'Google Pay (GPay)', 'Paytm', 'Amazon Pay'].map(app => (
+                              <button
+                                key={app}
+                                type="button"
+                                onClick={() => setSelectedUpiApp(app)}
+                                className={`p-2.5 rounded-xl border text-xs font-black text-center transition cursor-pointer ${
+                                  selectedUpiApp === app
+                                    ? 'bg-orange-500 border-orange-500 text-white shadow-xs'
+                                    : 'bg-gray-50 border-gray-200 text-gray-700 hover:bg-gray-100'
+                                }`}
+                              >
+                                {app}
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+
+                        {/* Custom UPI ID */}
+                        <div className="space-y-1.5">
+                          <label className="text-[11px] font-bold text-gray-600 uppercase">Or Enter UPI ID (VPA):</label>
+                          <div className="flex space-x-2">
+                            <input
+                              type="text"
+                              value={customUpiId}
+                              onChange={e => {
+                                setCustomUpiId(e.target.value);
+                                setIsUpiVerified(false);
+                              }}
+                              placeholder="e.g. mobile@ybl, user@paytm"
+                              className="flex-1 text-xs px-3 py-2 border border-gray-200 rounded-xl focus:outline-none focus:border-orange-500 font-bold"
+                            />
+                            <button
+                              type="button"
+                              onClick={() => {
+                                if (customUpiId.includes('@')) {
+                                  setIsUpiVerified(true);
+                                } else {
+                                  setCheckoutError('Please enter a valid UPI ID (e.g. yourname@ybl)');
+                                }
+                              }}
+                              className={`px-3 py-2 rounded-xl text-xs font-black transition cursor-pointer ${
+                                isUpiVerified ? 'bg-emerald-600 text-white' : 'bg-gray-100 text-gray-700 hover:bg-gray-200'
+                              }`}
+                            >
+                              {isUpiVerified ? 'Valid VPA ✓' : 'Check'}
+                            </button>
+                          </div>
+                        </div>
+
                         <button
-                          key={b}
-                          onClick={() => setSelectedBank(b)}
-                          className={`p-2.5 rounded-xl border text-xs font-black text-left transition cursor-pointer truncate ${
-                            selectedBank === b
-                              ? 'bg-orange-50 border-orange-500 text-orange-900'
-                              : 'bg-white border-gray-200 text-gray-700 hover:bg-gray-50'
-                          }`}
+                          type="button"
+                          onClick={() =>
+                            startOnlinePaymentSession(
+                              'UPI',
+                              `UPI (${customUpiId && isUpiVerified ? customUpiId : selectedUpiApp})`,
+                              customUpiId
+                            )
+                          }
+                          disabled={isInitiatingPayment}
+                          className="w-full py-3 px-4 bg-orange-500 hover:bg-orange-600 active:scale-95 text-white font-black text-xs rounded-xl shadow-md flex items-center justify-center space-x-2 transition cursor-pointer disabled:opacity-50"
                         >
-                          {b}
+                          <Smartphone className="w-4 h-4" />
+                          <span>
+                            {isInitiatingPayment
+                              ? 'Initiating UPI Request...'
+                              : `Proceed to Pay ₹${finalPayable} via ${customUpiId && isUpiVerified ? customUpiId : selectedUpiApp}`}
+                          </span>
                         </button>
-                      ))}
-                    </div>
-
-                    <button
-                      type="button"
-                      onClick={handlePlaceOrder}
-                      disabled={isProcessing}
-                      className="w-full mt-2 py-3 px-4 bg-emerald-600 hover:bg-emerald-700 active:scale-95 text-white font-black text-xs rounded-xl shadow-md flex items-center justify-center space-x-2 transition cursor-pointer"
-                    >
-                      <CheckCircle2 className="w-4 h-4" />
-                      <span>Pay ₹{finalPayable} via {selectedBank}</span>
-                    </button>
+                      </>
+                    )}
                   </div>
                 )}
 
-                {/* --- 5. CASH ON DELIVERY --- */}
+                {/* --- 3. WALLETS SECTION --- */}
+                {paymentMethod === 'WALLET' && (
+                  <div className="border-t pt-4 space-y-3">
+                    {paymentSession && paymentSession.method === 'WALLET' ? (
+                      <div className="p-4 bg-orange-50/50 border-2 border-orange-300 rounded-2xl space-y-3">
+                        <div className="flex items-center justify-between">
+                          <span className="text-xs font-black text-gray-900">Verify {paymentSession.channel} Payment (₹{paymentSession.amount})</span>
+                          <span className="text-xs font-black bg-amber-100 text-amber-900 px-2.5 py-0.5 rounded-full">⏱ {formatTimer(qrTimer)}</span>
+                        </div>
+                        <div className="flex space-x-2">
+                          <input
+                            type="text"
+                            value={utrInput}
+                            onChange={e => setUtrInput(e.target.value)}
+                            placeholder="Enter Wallet Transaction Ref"
+                            className="flex-1 text-xs px-3 py-2 bg-white border border-gray-300 rounded-xl font-mono font-bold"
+                          />
+                          <button
+                            type="button"
+                            onClick={handleVerifyOnlinePayment}
+                            disabled={isProcessing}
+                            className="px-4 py-2 bg-emerald-600 text-white text-xs font-black rounded-xl cursor-pointer"
+                          >
+                            {isProcessing ? 'Verifying...' : 'Verify & Pay'}
+                          </button>
+                        </div>
+                      </div>
+                    ) : (
+                      <>
+                        {/* Sahoo Money Wallet direct pay card */}
+                        <div className="p-3.5 rounded-2xl border-2 bg-orange-50/70 border-orange-300 flex items-center justify-between">
+                          <div className="flex items-center space-x-2.5">
+                            <span className="text-xl">👛</span>
+                            <div>
+                              <p className="text-xs font-black text-gray-900">Sahoo Money Wallet</p>
+                              <p className="text-[10px] text-gray-600">Available Balance: ₹{sahooMoneyBalance.toFixed(2)}</p>
+                            </div>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setUseSahooMoney(true);
+                              if (sahooMoneyBalance >= subtotalBeforeWallet) {
+                                handleConfirmImmediateOrder();
+                              }
+                            }}
+                            disabled={isProcessing || sahooMoneyBalance <= 0}
+                            className="px-3 py-1.5 bg-orange-500 hover:bg-orange-600 text-white font-black text-xs rounded-xl shadow-xs transition cursor-pointer disabled:opacity-40"
+                          >
+                            {sahooMoneyBalance >= subtotalBeforeWallet ? '1-Click Pay' : 'Apply Wallet'}
+                          </button>
+                        </div>
+
+                        {finalPayable > 0 && (
+                          <>
+                            <p className="text-xs font-bold text-gray-700">Or Pay Balance (₹{finalPayable}) via Wallet Partner:</p>
+                            {['Amazon Pay Balance', 'Paytm Wallet', 'PhonePe Wallet', 'MobiKwik'].map(w => (
+                              <div
+                                key={w}
+                                onClick={() => setSelectedWallet(w)}
+                                className={`p-3 rounded-xl border text-xs font-black cursor-pointer transition flex items-center justify-between ${
+                                  selectedWallet === w
+                                    ? 'bg-orange-50 border-orange-400 text-orange-900'
+                                    : 'bg-white border-gray-200 text-gray-700 hover:bg-gray-50'
+                                }`}
+                              >
+                                <span>{w}</span>
+                                {selectedWallet === w && <Check className="w-4 h-4 text-orange-600" />}
+                              </div>
+                            ))}
+
+                            <button
+                              type="button"
+                              onClick={() => startOnlinePaymentSession('WALLET', selectedWallet)}
+                              disabled={isInitiatingPayment}
+                              className="w-full mt-2 py-3 px-4 bg-orange-500 hover:bg-orange-600 text-white font-black text-xs rounded-xl shadow-md flex items-center justify-center space-x-2 transition cursor-pointer"
+                            >
+                              <span>Proceed to Pay ₹{finalPayable} via {selectedWallet}</span>
+                            </button>
+                          </>
+                        )}
+                      </>
+                    )}
+                  </div>
+                )}
+
+                {/* --- 4. NET BANKING SECTION --- */}
+                {paymentMethod === 'NETBANKING' && (
+                  <div className="border-t pt-4 space-y-3">
+                    {paymentSession && paymentSession.method === 'NETBANKING' ? (
+                      <div className="p-4 bg-orange-50/50 border-2 border-orange-300 rounded-2xl space-y-3">
+                        <div className="flex items-center justify-between">
+                          <span className="text-xs font-black text-gray-900">Verify {paymentSession.channel} Payment (₹{paymentSession.amount})</span>
+                          <span className="text-xs font-black bg-amber-100 text-amber-900 px-2.5 py-0.5 rounded-full">⏱ {formatTimer(qrTimer)}</span>
+                        </div>
+                        <div className="flex space-x-2">
+                          <input
+                            type="text"
+                            value={utrInput}
+                            onChange={e => setUtrInput(e.target.value)}
+                            placeholder="Enter Bank Reference / UTR"
+                            className="flex-1 text-xs px-3 py-2 bg-white border border-gray-300 rounded-xl font-mono font-bold"
+                          />
+                          <button
+                            type="button"
+                            onClick={handleVerifyOnlinePayment}
+                            disabled={isProcessing}
+                            className="px-4 py-2 bg-emerald-600 text-white text-xs font-black rounded-xl cursor-pointer"
+                          >
+                            {isProcessing ? 'Verifying...' : 'Verify & Confirm'}
+                          </button>
+                        </div>
+                      </div>
+                    ) : (
+                      <>
+                        <p className="text-xs font-bold text-gray-700">Popular Banks:</p>
+                        <div className="grid grid-cols-2 gap-2">
+                          {['State Bank of India', 'HDFC Bank', 'ICICI Bank', 'Axis Bank', 'Kotak Bank', 'Punjab National Bank'].map(b => (
+                            <button
+                              key={b}
+                              type="button"
+                              onClick={() => setSelectedBank(b)}
+                              className={`p-2.5 rounded-xl border text-xs font-black text-left transition cursor-pointer truncate ${
+                                selectedBank === b
+                                  ? 'bg-orange-50 border-orange-500 text-orange-900'
+                                  : 'bg-white border-gray-200 text-gray-700 hover:bg-gray-50'
+                              }`}
+                            >
+                              {b}
+                            </button>
+                          ))}
+                        </div>
+
+                        <button
+                          type="button"
+                          onClick={() => startOnlinePaymentSession('NETBANKING', selectedBank)}
+                          disabled={isInitiatingPayment}
+                          className="w-full mt-2 py-3 px-4 bg-orange-500 hover:bg-orange-600 text-white font-black text-xs rounded-xl shadow-md flex items-center justify-center space-x-2 transition cursor-pointer"
+                        >
+                          <span>Proceed to Pay ₹{finalPayable} via {selectedBank}</span>
+                        </button>
+                      </>
+                    )}
+                  </div>
+                )}
+
+                {/* --- 5. CASH ON DELIVERY (IMMEDIATE CONFIRMATION) --- */}
                 {paymentMethod === 'COD' && (
                   <div className="border-t pt-4 space-y-3">
                     <div className="bg-amber-50 p-4 rounded-2xl border border-amber-200 space-y-2">
                       <p className="text-xs font-black text-amber-900">💵 Cash on Delivery (COD)</p>
                       <p className="text-[11px] text-amber-800 leading-snug">
-                        Keep exact cash of ₹{finalPayable} ready or scan the delivery partner's QR code at your door.
+                        Keep exact cash of ₹{finalPayable} ready or scan the delivery partner's QR code at your door. Orders via COD are confirmed immediately.
                       </p>
                       <button
                         type="button"
-                        onClick={handlePlaceOrder}
+                        onClick={handleConfirmImmediateOrder}
                         disabled={isProcessing}
-                        className="w-full mt-2 py-3 px-4 bg-emerald-600 hover:bg-emerald-700 active:scale-95 text-white font-black text-xs rounded-xl shadow-md flex items-center justify-center space-x-2 transition cursor-pointer"
+                        className="w-full mt-2 py-3 px-4 bg-emerald-600 hover:bg-emerald-700 active:scale-95 text-white font-black text-xs rounded-xl shadow-md flex items-center justify-center space-x-2 transition cursor-pointer disabled:opacity-50"
                       >
                         <CheckCircle2 className="w-4 h-4" />
-                        <span>Confirm Cash on Delivery Order (Instant)</span>
+                        <span>{isProcessing ? 'Confirming Order...' : 'Confirm Cash on Delivery Order (Instant)'}</span>
                       </button>
                     </div>
                   </div>
@@ -1284,19 +1632,34 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
             </button>
           ) : (
             <button
-              onClick={handlePlaceOrder}
-              disabled={isProcessing}
-              className="px-7 py-3.5 bg-emerald-600 hover:bg-emerald-700 active:scale-95 text-white font-black text-xs sm:text-sm rounded-2xl shadow-lg shadow-emerald-600/25 transition cursor-pointer flex items-center space-x-2 disabled:opacity-50"
+              onClick={handleBottomPaymentAction}
+              disabled={isProcessing || isInitiatingPayment}
+              className="px-6 py-3.5 bg-emerald-600 hover:bg-emerald-700 active:scale-95 text-white font-black text-xs sm:text-sm rounded-2xl shadow-lg shadow-emerald-600/25 transition cursor-pointer flex items-center space-x-2 disabled:opacity-50"
             >
               {isProcessing ? (
                 <span className="flex items-center space-x-2">
                   <div className="w-4 h-4 border-2 border-white border-t-transparent rounded-full animate-spin"></div>
-                  <span>Confirming Order...</span>
+                  <span>Verifying...</span>
+                </span>
+              ) : (sahooMoneyApplied > 0 && finalPayable === 0) || paymentMethod === 'COD' ? (
+                <span className="flex items-center space-x-2">
+                  <CheckCircle2 className="w-4 h-4" />
+                  <span>CONFIRM COD ORDER (₹{finalPayable})</span>
+                </span>
+              ) : paymentSession && paymentSession.status === 'PENDING' ? (
+                <span className="flex items-center space-x-2">
+                  <CheckCircle2 className="w-4 h-4" />
+                  <span>VERIFY PAYMENT ({formatTimer(qrTimer)})</span>
+                </span>
+              ) : paymentSession && paymentSession.status === 'EXPIRED' ? (
+                <span className="flex items-center space-x-2">
+                  <RotateCcw className="w-4 h-4" />
+                  <span>REGENERATE QR / RETRY</span>
                 </span>
               ) : (
                 <span className="flex items-center space-x-2">
-                  <CheckCircle2 className="w-4 h-4" />
-                  <span>PAY ₹{finalPayable} & PLACE ORDER</span>
+                  <ArrowRight className="w-4 h-4" />
+                  <span>PROCEED TO PAY ₹{finalPayable}</span>
                 </span>
               )}
             </button>

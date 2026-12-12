@@ -13,6 +13,7 @@ const Order = require('./models/Order');
 const User = require('./models/User');
 const OtpSession = require('./models/OtpSession');
 const AuthSession = require('./models/AuthSession');
+const PaymentSession = require('./models/PaymentSession');
 
 let nodemailer = null;
 try {
@@ -122,6 +123,7 @@ function verifyAuthToken(token) {
 }
 
 const inMemorySessions = new Map();
+const inMemoryPayments = new Map();
 
 async function createPersistentSession(user, role) {
   const token = signAuthToken({
@@ -1607,281 +1609,628 @@ app.get('/api/admin/sales', requireAdmin, async (req, res) => {
   }
 });
 
+// Shared Stock Validation & Order Confirmation Helper (Atomic MongoDB Inventory)
+async function validateAndResolveOrderItems(rawItemsList = []) {
+  const resolvedItems = [];
+  const catalog = isDbConnected ? await MenuItem.find({}) : inMemoryMenuItems;
+
+  for (const rawItem of rawItemsList) {
+    const qty = Math.max(1, parseInt(rawItem.qty, 10) || 1);
+    const { baseName, variantLabel } = parseItemNameAndVariant(rawItem.name);
+    const variant = rawItem.variant || variantLabel || '';
+    const matched = catalog.find(m =>
+      (rawItem.productId && m.id === rawItem.productId) ||
+      (rawItem.id && m.id === rawItem.id) ||
+      m.name.toLowerCase() === baseName.toLowerCase()
+    );
+
+    const unitPrice = Number(rawItem.unitPrice ?? rawItem.price) || 0;
+    const lineTotal = unitPrice * qty;
+    const unit = rawItem.unit || (variant ? inferUnitFromLabel(variant) : matched?.unit) || 'pcs';
+
+    if (matched) {
+      const availableQty = Number(matched.stockQuantity ?? 0);
+      if (matched.isAvailable === false || availableQty <= 0) {
+        return {
+          ok: false,
+          statusCode: 400,
+          code: 'OUT_OF_STOCK',
+          message: `${matched.name} is currently out of stock.`
+        };
+      }
+      if (availableQty < qty) {
+        return {
+          ok: false,
+          statusCode: 400,
+          code: 'INSUFFICIENT_STOCK',
+          message: `Insufficient stock for ${matched.name}: only ${availableQty} ${matched.unit || 'pcs'} available, you requested ${qty}.`
+        };
+      }
+    }
+
+    resolvedItems.push({
+      productId: matched ? matched.id : (rawItem.productId || rawItem.id || ''),
+      name: rawItem.name || matched?.name || 'Sweet Item',
+      variant,
+      unit,
+      qty,
+      unitPrice,
+      price: unitPrice,
+      lineTotal,
+      img: rawItem.img || matched?.img || ''
+    });
+  }
+
+  return { ok: true, resolvedItems };
+}
+
+async function createAndConfirmOrder(orderData = {}) {
+  const orderId = orderData.id || `SS-${Math.floor(100000 + Math.random() * 900000)}`;
+  const normalizedOrderUser = normalizeUserKey(orderData.userIdentifier) || '8763332962';
+  const rawItemsList = Array.isArray(orderData.itemsList) ? orderData.itemsList : [];
+
+  // 1. Resolve & Validate Stock Availability
+  const stockCheck = await validateAndResolveOrderItems(rawItemsList);
+  if (!stockCheck.ok) {
+    return stockCheck;
+  }
+  const { resolvedItems } = stockCheck;
+
+  // 2. Atomically Decrement Stock in MongoDB (or Memory Store) with Rollback Safety
+  const decremented = [];
+  if (isDbConnected) {
+    for (const item of resolvedItems) {
+      if (!item.productId) continue;
+      const updated = await MenuItem.findOneAndUpdate(
+        { id: item.productId, isAvailable: true, stockQuantity: { $gte: item.qty } },
+        { $inc: { stockQuantity: -item.qty, totalSold: item.qty } },
+        { new: true }
+      );
+
+      if (!updated) {
+        for (const prev of decremented) {
+          await MenuItem.findOneAndUpdate(
+            { id: prev.productId },
+            { $inc: { stockQuantity: prev.qty, totalSold: -prev.qty }, $set: { isAvailable: true } }
+          );
+        }
+        return {
+          ok: false,
+          statusCode: 400,
+          code: 'INSUFFICIENT_STOCK',
+          message: `Insufficient stock for ${item.name}. Please adjust quantity and try again.`
+        };
+      }
+
+      let needsSave = false;
+      if (updated.stockQuantity <= 0) {
+        updated.isAvailable = false;
+        needsSave = true;
+      }
+      if (item.variant && Array.isArray(updated.variants)) {
+        const v = updated.variants.find(vr => vr.label === item.variant);
+        if (v) {
+          v.stockQuantity = Math.max(0, (v.stockQuantity ?? 40) - item.qty);
+          needsSave = true;
+        }
+      }
+      if (needsSave) await updated.save();
+
+      decremented.push(item);
+    }
+  } else {
+    for (const item of resolvedItems) {
+      if (!item.productId) continue;
+      const memItem = inMemoryMenuItems.find(m => m.id === item.productId);
+      if (!memItem || !memItem.isAvailable || (memItem.stockQuantity ?? 0) < item.qty) {
+        for (const prev of decremented) {
+          const mPrev = inMemoryMenuItems.find(m => m.id === prev.productId);
+          if (mPrev) {
+            mPrev.stockQuantity += prev.qty;
+            mPrev.totalSold = Math.max(0, (mPrev.totalSold || 0) - prev.qty);
+            mPrev.isAvailable = true;
+          }
+        }
+        return {
+          ok: false,
+          statusCode: 400,
+          code: 'INSUFFICIENT_STOCK',
+          message: `Insufficient stock for ${item.name}.`
+        };
+      }
+      memItem.stockQuantity = Math.max(0, (memItem.stockQuantity ?? 0) - item.qty);
+      memItem.totalSold = (memItem.totalSold || 0) + item.qty;
+      if (memItem.stockQuantity <= 0) memItem.isAvailable = false;
+      if (item.variant && Array.isArray(memItem.variants)) {
+        const v = memItem.variants.find(vr => vr.label === item.variant);
+        if (v) v.stockQuantity = Math.max(0, (v.stockQuantity ?? 40) - item.qty);
+      }
+      decremented.push(item);
+    }
+  }
+
+  // 3. Build Complete Order Document (Customer, Delivery, Payment, Pricing)
+  const userDoc = isDbConnected
+    ? await User.findOne({ identifier: normalizedOrderUser })
+    : inMemoryUsers.get(normalizedOrderUser);
+
+  const subtotal = Number(orderData.subtotal ?? orderData.itemTotal) ||
+    resolvedItems.reduce((sum, it) => sum + it.lineTotal, 0);
+  const deliveryFee = Number(orderData.deliveryFee ?? 35);
+  const platformFee = Number(orderData.platformFee ?? 5);
+  const discount = Number(orderData.discount ?? 0);
+  const tip = Number(orderData.tip ?? 0);
+  const grandTotal = Number(orderData.grandTotal ?? orderData.total) ||
+    Math.max(0, subtotal + deliveryFee + platformFee + tip - discount);
+
+  const payMethod = orderData.paymentDetails?.paymentMethod || orderData.paymentMethod || 'COD';
+  const walletUsed = Number(orderData.paymentDetails?.walletAmountUsed ?? orderData.sahooMoneyUsed ?? 0);
+  const defaultPayStatus = (payMethod === 'COD' && grandTotal > 0) ? 'Pending' : 'Paid';
+  const payStatus = orderData.paymentDetails?.paymentStatus || defaultPayStatus;
+  const txRef = orderData.paymentDetails?.transactionRef || orderData.transactionRef || '';
+
+  const recipientName = orderData.deliveryDetails?.recipientName || orderData.customerName || userDoc?.name || 'Customer';
+  const contactPhone = orderData.deliveryDetails?.contactPhone || orderData.customerPhone || userDoc?.phone || '8763332962';
+  const fullAddress = orderData.deliveryDetails?.address || orderData.address || 'Nagapur, Near Punjab National Bank, Gop, Puri';
+
+  const newOrder = {
+    id: orderId,
+    userId: userDoc?._id || undefined,
+    userIdentifier: normalizedOrderUser,
+    customerName: recipientName,
+    customerPhone: contactPhone,
+    customerEmail: orderData.customerEmail || userDoc?.email || (normalizedOrderUser.includes('@') ? normalizedOrderUser : ''),
+    date: new Date().toLocaleDateString([], { month: 'short', day: 'numeric', year: 'numeric', hour: '2-digit', minute: '2-digit' }),
+    items: orderData.items || resolvedItems.map(i => `${i.name} (x${i.qty})`).join(', ') || 'Sahoo Sweets Assorted Pack',
+    itemsList: resolvedItems,
+    subtotal,
+    itemTotal: subtotal,
+    deliveryFee,
+    platformFee,
+    discount,
+    tip,
+    grandTotal,
+    total: grandTotal,
+    status: 'Order Confirmed',
+    statusIndex: 0,
+    steps: ["Order Confirmed", "Placed", "Shipped/Preparing", "Out for Delivery", "Delivered"],
+    payment: orderData.payment || (payMethod === 'COD' ? 'Cash on Delivery (COD)' : payMethod),
+    paymentMethod: payMethod,
+    paymentDetails: {
+      paymentMethod: payMethod,
+      paymentStatus: payStatus,
+      transactionRef: txRef,
+      amount: grandTotal,
+      walletAmountUsed: walletUsed
+    },
+    address: fullAddress,
+    deliveryDetails: {
+      recipientName,
+      contactPhone,
+      address: fullAddress,
+      landmark: orderData.deliveryDetails?.landmark || orderData.landmark || '',
+      deliveryInstructions: orderData.deliveryDetails?.deliveryInstructions || orderData.deliveryInstructions || '',
+      deliveryStatus: 'Order Confirmed'
+    },
+    deliveryInstructions: orderData.deliveryInstructions || '',
+    cookingInstruction: orderData.cookingInstruction || '',
+    estimatedMinutes: 24,
+    partner: {
+      name: 'Ramesh Kumar',
+      phone: '+91 98612 34567',
+      rating: 4.9,
+      deliveries: '1,420+',
+      avatar: 'https://images.unsplash.com/photo-1534528741775-53994a69daeb?w=150&auto=format&fit=crop&q=80',
+      badge: 'Top Rated Valet'
+    }
+  };
+
+  const earnedPoints = Math.max(1, Math.round(grandTotal * 0.1));
+
+  if (isDbConnected) {
+    const createdOrder = await Order.create(newOrder);
+    if (userDoc) {
+      const walletDebit = walletUsed > 0 ? walletUsed : (payMethod === 'WALLET' || newOrder.payment === 'Sahoo Money Wallet' ? grandTotal : 0);
+      if (walletDebit > 0) {
+        userDoc.walletBalance = Math.max(0, (userDoc.walletBalance || 0) - walletDebit);
+        userDoc.walletHistory.unshift({
+          id: Date.now(),
+          type: 'debit',
+          title: `Paid for Order #${newOrder.id}`,
+          amount: walletDebit,
+          date: newOrder.date
+        });
+      }
+      userDoc.rewardPoints = (userDoc.rewardPoints || 0) + earnedPoints;
+      userDoc.rewardsHistory.unshift({
+        id: Date.now() + 1,
+        type: 'earned',
+        title: `Order #${newOrder.id} Purchase Points`,
+        points: earnedPoints,
+        date: newOrder.date
+      });
+      await userDoc.save();
+    }
+    const updatedMenu = await MenuItem.find({}).sort({ id: 1 });
+    return {
+      ok: true,
+      statusCode: 201,
+      message: 'Order placed & stock updated in MongoDB!',
+      order: createdOrder,
+      earnedPoints,
+      updatedMenu
+    };
+  } else {
+    inMemoryOrders.unshift(newOrder);
+    if (userDoc) {
+      const walletDebit = walletUsed > 0 ? walletUsed : (payMethod === 'WALLET' || newOrder.payment === 'Sahoo Money Wallet' ? grandTotal : 0);
+      if (walletDebit > 0) {
+        userDoc.walletBalance = Math.max(0, (userDoc.walletBalance || 0) - walletDebit);
+        userDoc.walletHistory.unshift({
+          id: Date.now(),
+          type: 'debit',
+          title: `Paid for Order #${newOrder.id}`,
+          amount: walletDebit,
+          date: newOrder.date
+        });
+      }
+      userDoc.rewardPoints = (userDoc.rewardPoints || 0) + earnedPoints;
+      userDoc.rewardsHistory.unshift({
+        id: Date.now() + 1,
+        type: 'earned',
+        title: `Order #${newOrder.id} Purchase Points`,
+        points: earnedPoints,
+        date: newOrder.date
+      });
+    }
+    return {
+      ok: true,
+      statusCode: 201,
+      message: 'Order created successfully!',
+      order: newOrder,
+      earnedPoints,
+      updatedMenu: inMemoryMenuItems
+    };
+  }
+}
+
 app.post('/api/orders', async (req, res) => {
   try {
     const orderData = req.body || {};
-    const orderId = orderData.id || `SS-${Math.floor(100000 + Math.random() * 900000)}`;
-    const normalizedOrderUser = normalizeUserKey(orderData.userIdentifier) || '8763332962';
-    const rawItemsList = Array.isArray(orderData.itemsList) ? orderData.itemsList : [];
+    const payMethod = String(orderData.paymentDetails?.paymentMethod || orderData.paymentMethod || 'COD').toUpperCase();
+    const payableAmount = Number(orderData.grandTotal ?? orderData.total ?? 0);
 
-    // 1. Resolve & Validate Stock Availability for all requested items
-    const resolvedItems = [];
-    const catalog = isDbConnected ? await MenuItem.find({}) : inMemoryMenuItems;
+    // COD or 100% Sahoo Money Wallet (₹0 payable remaining) confirm immediately
+    const isImmediateAllowed = payMethod === 'COD' || payableAmount <= 0 || payMethod === 'WALLET_INTERNAL';
 
-    for (const rawItem of rawItemsList) {
-      const qty = Math.max(1, parseInt(rawItem.qty, 10) || 1);
-      const { baseName, variantLabel } = parseItemNameAndVariant(rawItem.name);
-      const variant = rawItem.variant || variantLabel || '';
-      const matched = catalog.find(m =>
-        (rawItem.productId && m.id === rawItem.productId) ||
-        (rawItem.id && m.id === rawItem.id) ||
-        m.name.toLowerCase() === baseName.toLowerCase()
-      );
-
-      const unitPrice = Number(rawItem.unitPrice ?? rawItem.price) || 0;
-      const lineTotal = unitPrice * qty;
-      const unit = rawItem.unit || (variant ? inferUnitFromLabel(variant) : matched?.unit) || 'pcs';
-
-      if (matched) {
-        const availableQty = Number(matched.stockQuantity ?? 0);
-        if (matched.isAvailable === false || availableQty <= 0) {
-          return res.status(400).json({
-            success: false,
-            code: 'OUT_OF_STOCK',
-            message: `${matched.name} is currently out of stock.`
-          });
-        }
-        if (availableQty < qty) {
-          return res.status(400).json({
-            success: false,
-            code: 'INSUFFICIENT_STOCK',
-            message: `Insufficient stock for ${matched.name}: only ${availableQty} ${matched.unit || 'pcs'} available, you requested ${qty}.`
-          });
-        }
-      }
-
-      resolvedItems.push({
-        productId: matched ? matched.id : (rawItem.productId || rawItem.id || ''),
-        name: rawItem.name || matched?.name || 'Sweet Item',
-        variant,
-        unit,
-        qty,
-        unitPrice,
-        price: unitPrice,
-        lineTotal,
-        img: rawItem.img || matched?.img || ''
-      });
-    }
-
-    // 2. Atomically Decrement Stock in MongoDB (or Memory Store) with Rollback Safety
-    const decremented = [];
-    if (isDbConnected) {
-      for (const item of resolvedItems) {
-        if (!item.productId) continue;
-        const updated = await MenuItem.findOneAndUpdate(
-          { id: item.productId, isAvailable: true, stockQuantity: { $gte: item.qty } },
-          { $inc: { stockQuantity: -item.qty, totalSold: item.qty } },
-          { new: true }
-        );
-
-        if (!updated) {
-          // Rollback any already-decremented items in this order
-          for (const prev of decremented) {
-            await MenuItem.findOneAndUpdate(
-              { id: prev.productId },
-              { $inc: { stockQuantity: prev.qty, totalSold: -prev.qty }, $set: { isAvailable: true } }
-            );
-          }
-          return res.status(400).json({
-            success: false,
-            code: 'INSUFFICIENT_STOCK',
-            message: `Insufficient stock for ${item.name}. Please adjust quantity and try again.`
-          });
-        }
-
-        // Also update variant stock & out-of-stock flag if stock hits 0
-        let needsSave = false;
-        if (updated.stockQuantity <= 0) {
-          updated.isAvailable = false;
-          needsSave = true;
-        }
-        if (item.variant && Array.isArray(updated.variants)) {
-          const v = updated.variants.find(vr => vr.label === item.variant);
-          if (v) {
-            v.stockQuantity = Math.max(0, (v.stockQuantity ?? 40) - item.qty);
-            needsSave = true;
-          }
-        }
-        if (needsSave) await updated.save();
-
-        decremented.push(item);
-      }
-    } else {
-      for (const item of resolvedItems) {
-        if (!item.productId) continue;
-        const memItem = inMemoryMenuItems.find(m => m.id === item.productId);
-        if (!memItem || !memItem.isAvailable || (memItem.stockQuantity ?? 0) < item.qty) {
-          for (const prev of decremented) {
-            const mPrev = inMemoryMenuItems.find(m => m.id === prev.productId);
-            if (mPrev) {
-              mPrev.stockQuantity += prev.qty;
-              mPrev.totalSold = Math.max(0, (mPrev.totalSold || 0) - prev.qty);
-              mPrev.isAvailable = true;
-            }
-          }
-          return res.status(400).json({
-            success: false,
-            code: 'INSUFFICIENT_STOCK',
-            message: `Insufficient stock for ${item.name}.`
-          });
-        }
-        memItem.stockQuantity = Math.max(0, (memItem.stockQuantity ?? 0) - item.qty);
-        memItem.totalSold = (memItem.totalSold || 0) + item.qty;
-        if (memItem.stockQuantity <= 0) memItem.isAvailable = false;
-        if (item.variant && Array.isArray(memItem.variants)) {
-          const v = memItem.variants.find(vr => vr.label === item.variant);
-          if (v) v.stockQuantity = Math.max(0, (v.stockQuantity ?? 40) - item.qty);
-        }
-        decremented.push(item);
-      }
-    }
-
-    // 3. Build Complete Order Document (Customer, Delivery, Payment, Pricing)
-    const userDoc = isDbConnected
-      ? await User.findOne({ identifier: normalizedOrderUser })
-      : inMemoryUsers.get(normalizedOrderUser);
-
-    const subtotal = Number(orderData.subtotal ?? orderData.itemTotal) ||
-      resolvedItems.reduce((sum, it) => sum + it.lineTotal, 0);
-    const deliveryFee = Number(orderData.deliveryFee ?? 35);
-    const platformFee = Number(orderData.platformFee ?? 5);
-    const discount = Number(orderData.discount ?? 0);
-    const tip = Number(orderData.tip ?? 0);
-    const grandTotal = Number(orderData.grandTotal ?? orderData.total) ||
-      Math.max(0, subtotal + deliveryFee + platformFee + tip - discount);
-
-    const payMethod = orderData.paymentDetails?.paymentMethod || orderData.paymentMethod || 'COD';
-    const walletUsed = Number(orderData.paymentDetails?.walletAmountUsed ?? orderData.sahooMoneyUsed ?? 0);
-    const defaultPayStatus = (payMethod === 'COD' && grandTotal > 0) ? 'Pending' : 'Paid';
-    const payStatus = orderData.paymentDetails?.paymentStatus || defaultPayStatus;
-    const txRef = orderData.paymentDetails?.transactionRef || orderData.transactionRef || '';
-
-    const recipientName = orderData.deliveryDetails?.recipientName || orderData.customerName || userDoc?.name || 'Customer';
-    const contactPhone = orderData.deliveryDetails?.contactPhone || orderData.customerPhone || userDoc?.phone || '8763332962';
-    const fullAddress = orderData.deliveryDetails?.address || orderData.address || 'Nagapur, Near Punjab National Bank, Gop, Puri';
-
-    const newOrder = {
-      id: orderId,
-      userId: userDoc?._id || undefined,
-      userIdentifier: normalizedOrderUser,
-      customerName: recipientName,
-      customerPhone: contactPhone,
-      customerEmail: orderData.customerEmail || userDoc?.email || (normalizedOrderUser.includes('@') ? normalizedOrderUser : ''),
-      date: new Date().toLocaleDateString([], { month: 'short', day: 'numeric', year: 'numeric', hour: '2-digit', minute: '2-digit' }),
-      items: orderData.items || resolvedItems.map(i => `${i.name} (x${i.qty})`).join(', ') || 'Sahoo Sweets Assorted Pack',
-      itemsList: resolvedItems,
-      subtotal,
-      itemTotal: subtotal,
-      deliveryFee,
-      platformFee,
-      discount,
-      tip,
-      grandTotal,
-      total: grandTotal,
-      status: 'Order Confirmed',
-      statusIndex: 0,
-      steps: ["Order Confirmed", "Placed", "Shipped/Preparing", "Out for Delivery", "Delivered"],
-      payment: orderData.payment || (payMethod === 'COD' ? 'Cash on Delivery (COD)' : payMethod),
-      paymentMethod: payMethod,
-      paymentDetails: {
-        paymentMethod: payMethod,
-        paymentStatus: payStatus,
-        transactionRef: txRef,
-        amount: grandTotal,
-        walletAmountUsed: walletUsed
-      },
-      address: fullAddress,
-      deliveryDetails: {
-        recipientName,
-        contactPhone,
-        address: fullAddress,
-        landmark: orderData.deliveryDetails?.landmark || orderData.landmark || '',
-        deliveryInstructions: orderData.deliveryDetails?.deliveryInstructions || orderData.deliveryInstructions || '',
-        deliveryStatus: 'Order Confirmed'
-      },
-      deliveryInstructions: orderData.deliveryInstructions || '',
-      cookingInstruction: orderData.cookingInstruction || '',
-      estimatedMinutes: 24,
-      partner: {
-        name: 'Ramesh Kumar',
-        phone: '+91 98612 34567',
-        rating: 4.9,
-        deliveries: '1,420+',
-        avatar: 'https://images.unsplash.com/photo-1534528741775-53994a69daeb?w=150&auto=format&fit=crop&q=80',
-        badge: 'Top Rated Valet'
-      }
-    };
-
-    const earnedPoints = Math.max(1, Math.round(grandTotal * 0.1));
-
-    if (isDbConnected) {
-      const createdOrder = await Order.create(newOrder);
-
-      if (userDoc) {
-        const walletDebit = walletUsed > 0 ? walletUsed : (payMethod === 'WALLET' || newOrder.payment === 'Sahoo Money Wallet' ? grandTotal : 0);
-        if (walletDebit > 0) {
-          userDoc.walletBalance = Math.max(0, (userDoc.walletBalance || 0) - walletDebit);
-          userDoc.walletHistory.unshift({
-            id: Date.now(),
-            type: 'debit',
-            title: `Paid for Order #${newOrder.id}`,
-            amount: walletDebit,
-            date: newOrder.date
-          });
-        }
-        userDoc.rewardPoints = (userDoc.rewardPoints || 0) + earnedPoints;
-        userDoc.rewardsHistory.unshift({
-          id: Date.now() + 1,
-          type: 'earned',
-          title: `Order #${newOrder.id} Purchase Points`,
-          points: earnedPoints,
-          date: newOrder.date
-        });
-        await userDoc.save();
-      }
-
-      const updatedMenu = await MenuItem.find({}).sort({ id: 1 });
-      return res.status(201).json({
-        success: true,
-        message: 'Order placed & stock updated in MongoDB!',
-        order: createdOrder,
-        earnedPoints,
-        updatedMenu
-      });
-    } else {
-      inMemoryOrders.unshift(newOrder);
-      if (userDoc) {
-        const walletDebit = walletUsed > 0 ? walletUsed : (payMethod === 'WALLET' || newOrder.payment === 'Sahoo Money Wallet' ? grandTotal : 0);
-        if (walletDebit > 0) {
-          userDoc.walletBalance = Math.max(0, (userDoc.walletBalance || 0) - walletDebit);
-          userDoc.walletHistory.unshift({
-            id: Date.now(),
-            type: 'debit',
-            title: `Paid for Order #${newOrder.id}`,
-            amount: walletDebit,
-            date: newOrder.date
-          });
-        }
-        userDoc.rewardPoints = (userDoc.rewardPoints || 0) + earnedPoints;
-        userDoc.rewardsHistory.unshift({
-          id: Date.now() + 1,
-          type: 'earned',
-          title: `Order #${newOrder.id} Purchase Points`,
-          points: earnedPoints,
-          date: newOrder.date
+    if (!isImmediateAllowed) {
+      // Online payments (QR_CODE, UPI, WALLET gateway, NETBANKING) must be verified via PaymentSession first
+      const verifiedPaymentId = orderData.verifiedPaymentId || orderData.paymentId;
+      if (!verifiedPaymentId) {
+        return res.status(400).json({
+          success: false,
+          code: 'PAYMENT_VERIFICATION_REQUIRED',
+          message: 'Online payment must be verified before confirming the order.'
         });
       }
-      return res.status(201).json({
-        success: true,
-        message: 'Order created successfully!',
-        order: newOrder,
-        earnedPoints,
-        updatedMenu: inMemoryMenuItems
+
+      const session = isDbConnected
+        ? await PaymentSession.findOne({ paymentId: verifiedPaymentId })
+        : inMemoryPayments.get(verifiedPaymentId);
+
+      if (!session || session.status !== 'PAID') {
+        return res.status(400).json({
+          success: false,
+          code: 'PAYMENT_NOT_VERIFIED',
+          message: 'Payment has not been verified yet. Please complete payment first.'
+        });
+      }
+
+      if (session.confirmedOrderId) {
+        const existingOrder = isDbConnected
+          ? await Order.findOne({ id: session.confirmedOrderId })
+          : inMemoryOrders.find(o => o.id === session.confirmedOrderId);
+        if (existingOrder) {
+          return res.status(200).json({
+            success: true,
+            order: existingOrder,
+            message: 'Order already confirmed for this verified payment.'
+          });
+        }
+      }
+    }
+
+    const result = await createAndConfirmOrder(orderData);
+    if (!result.ok) {
+      return res.status(result.statusCode || 400).json({
+        success: false,
+        code: result.code,
+        message: result.message
       });
     }
+
+    return res.status(201).json({
+      success: true,
+      message: result.message,
+      order: result.order,
+      earnedPoints: result.earnedPoints,
+      updatedMenu: result.updatedMenu
+    });
   } catch (err) {
     console.error('[Create Order Error]:', err);
     return res.status(500).json({ success: false, message: 'Failed to place order' });
+  }
+});
+
+// =============================================================================
+// ONLINE PAYMENT & 5-MINUTE QR VERIFICATION APIS (Flipkart-Style Flow)
+// =============================================================================
+const MERCHANT_UPI_ID = process.env.MERCHANT_UPI_ID || '8763332962@ybl';
+const PAYMENT_TTL_MS = 5 * 60 * 1000; // Exact 5 minutes (300 seconds)
+
+app.post('/api/payments/initiate', async (req, res) => {
+  try {
+    const { paymentMethod = 'QR_CODE', paymentChannel = '', upiId = '', orderDraft = {} } = req.body || {};
+    const cleanMethod = String(paymentMethod).toUpperCase();
+
+    if (cleanMethod === 'CARD') {
+      return res.status(400).json({
+        success: false,
+        code: 'PAYMENT_METHOD_DISABLED',
+        message: 'Card payment is currently disabled. Please use QR Code, UPI, Wallet, Net Banking, or Cash on Delivery.'
+      });
+    }
+
+    const amount = Number(orderDraft.grandTotal ?? orderDraft.total ?? req.body?.amount ?? 0);
+    if (!Number.isFinite(amount) || amount <= 0) {
+      return res.status(400).json({
+        success: false,
+        message: 'Payable amount must be greater than ₹0 for online payment.'
+      });
+    }
+
+    // Validate stock before generating payment QR / UPI session
+    const rawItemsList = Array.isArray(orderDraft.itemsList) ? orderDraft.itemsList : [];
+    const stockCheck = await validateAndResolveOrderItems(rawItemsList);
+    if (!stockCheck.ok) {
+      return res.status(stockCheck.statusCode || 400).json({
+        success: false,
+        code: stockCheck.code,
+        message: stockCheck.message
+      });
+    }
+
+    const paymentId = `PAY-${Date.now()}-${crypto.randomInt(1000, 9999)}`;
+    const expiresAt = new Date(Date.now() + PAYMENT_TTL_MS);
+    const normUser = normalizeUserKey(orderDraft.userIdentifier || req.body?.userIdentifier) || '8763332962';
+
+    const qrPayload = `upi://pay?pa=${encodeURIComponent(MERCHANT_UPI_ID)}&pn=${encodeURIComponent('Sahoo Sweets')}&am=${amount.toFixed(2)}&cu=INR&tn=${encodeURIComponent(`Sahoo Sweets ${paymentId}`)}`;
+
+    const sessionData = {
+      paymentId,
+      userIdentifier: normUser,
+      paymentMethod: cleanMethod,
+      paymentChannel: paymentChannel || cleanMethod,
+      upiId: upiId || MERCHANT_UPI_ID,
+      qrPayload,
+      amount,
+      status: 'PENDING',
+      transactionRef: '',
+      expiresAt,
+      confirmedOrderId: '',
+      orderDraft: {
+        ...orderDraft,
+        userIdentifier: normUser,
+        paymentMethod: cleanMethod
+      }
+    };
+
+    if (isDbConnected) {
+      await PaymentSession.create(sessionData);
+    } else {
+      inMemoryPayments.set(paymentId, sessionData);
+    }
+
+    return res.status(201).json({
+      success: true,
+      paymentId,
+      status: 'PENDING',
+      amount,
+      merchantUpiId: MERCHANT_UPI_ID,
+      qrPayload,
+      expiresAt: expiresAt.toISOString(),
+      expiresInSeconds: 300
+    });
+  } catch (err) {
+    console.error('[Payment Initiate Error]:', err);
+    return res.status(500).json({ success: false, message: 'Failed to initiate payment session.' });
+  }
+});
+
+app.get('/api/payments/:paymentId/status', async (req, res) => {
+  try {
+    const { paymentId } = req.params;
+    const session = isDbConnected
+      ? await PaymentSession.findOne({ paymentId })
+      : inMemoryPayments.get(paymentId);
+
+    if (!session) {
+      return res.status(404).json({ success: false, message: 'Payment session not found.' });
+    }
+
+    const now = Date.now();
+    const expTime = new Date(session.expiresAt).getTime();
+    let currentStatus = session.status;
+
+    if (currentStatus === 'PENDING' && now > expTime) {
+      currentStatus = 'EXPIRED';
+      session.status = 'EXPIRED';
+      if (isDbConnected) await session.save();
+    }
+
+    let confirmedOrder = null;
+    let updatedMenu = null;
+    if (currentStatus === 'PAID' && session.confirmedOrderId) {
+      confirmedOrder = isDbConnected
+        ? await Order.findOne({ id: session.confirmedOrderId })
+        : inMemoryOrders.find(o => o.id === session.confirmedOrderId);
+      updatedMenu = isDbConnected
+        ? await MenuItem.find({}).sort({ id: 1 })
+        : inMemoryMenuItems;
+    }
+
+    return res.json({
+      success: true,
+      paymentId: session.paymentId,
+      status: currentStatus,
+      amount: session.amount,
+      transactionRef: session.transactionRef || '',
+      remainingSeconds: currentStatus === 'PENDING' ? Math.max(0, Math.ceil((expTime - now) / 1000)) : 0,
+      order: confirmedOrder,
+      updatedMenu
+    });
+  } catch (err) {
+    console.error('[Payment Status Error]:', err);
+    return res.status(500).json({ success: false, message: 'Failed to check payment status.' });
+  }
+});
+
+async function completeVerifiedPayment(session, transactionRef = '') {
+  const now = Date.now();
+  const expTime = new Date(session.expiresAt).getTime();
+
+  if (session.status === 'PAID' && session.confirmedOrderId) {
+    const existingOrder = isDbConnected
+      ? await Order.findOne({ id: session.confirmedOrderId })
+      : inMemoryOrders.find(o => o.id === session.confirmedOrderId);
+    const updatedMenu = isDbConnected
+      ? await MenuItem.find({}).sort({ id: 1 })
+      : inMemoryMenuItems;
+    return { ok: true, alreadyPaid: true, order: existingOrder, updatedMenu, transactionRef: session.transactionRef };
+  }
+
+  if (session.status === 'EXPIRED' || now > expTime) {
+    session.status = 'EXPIRED';
+    if (isDbConnected) await session.save();
+    return {
+      ok: false,
+      statusCode: 400,
+      code: 'PAYMENT_EXPIRED',
+      message: 'This 5-minute QR/payment attempt has expired. Please generate a fresh QR code or choose another payment method.'
+    };
+  }
+
+  const finalRef = String(transactionRef || '').trim();
+  if (!finalRef || finalRef.length < 6) {
+    return {
+      ok: false,
+      statusCode: 400,
+      code: 'INVALID_TRANSACTION_REF',
+      message: 'Please enter a valid UPI Transaction ID / UTR Reference (minimum 6 characters) after completing payment.'
+    };
+  }
+
+  const orderDraft = {
+    ...(session.orderDraft || {}),
+    paymentMethod: session.paymentMethod,
+    paymentDetails: {
+      ...(session.orderDraft?.paymentDetails || {}),
+      paymentMethod: session.paymentMethod,
+      paymentStatus: 'Paid',
+      transactionRef: finalRef,
+      amount: session.amount,
+      walletAmountUsed: Number(session.orderDraft?.paymentDetails?.walletAmountUsed ?? session.orderDraft?.sahooMoneyUsed ?? 0)
+    }
+  };
+
+  const confirmResult = await createAndConfirmOrder(orderDraft);
+  if (!confirmResult.ok) {
+    return confirmResult;
+  }
+
+  session.status = 'PAID';
+  session.transactionRef = finalRef;
+  session.verifiedAt = new Date();
+  session.confirmedOrderId = confirmResult.order.id;
+  if (isDbConnected) await session.save();
+
+  return {
+    ok: true,
+    order: confirmResult.order,
+    earnedPoints: confirmResult.earnedPoints,
+    updatedMenu: confirmResult.updatedMenu,
+    transactionRef: finalRef
+  };
+}
+
+app.post('/api/payments/:paymentId/verify', async (req, res) => {
+  try {
+    const { paymentId } = req.params;
+    const { transactionRef } = req.body || {};
+
+    const session = isDbConnected
+      ? await PaymentSession.findOne({ paymentId })
+      : inMemoryPayments.get(paymentId);
+
+    if (!session) {
+      return res.status(404).json({ success: false, message: 'Payment session not found.' });
+    }
+
+    const result = await completeVerifiedPayment(session, transactionRef);
+    if (!result.ok) {
+      return res.status(result.statusCode || 400).json({
+        success: false,
+        code: result.code,
+        message: result.message
+      });
+    }
+
+    return res.status(200).json({
+      success: true,
+      status: 'PAID',
+      message: 'Payment verified and order confirmed!',
+      transactionRef: result.transactionRef,
+      order: result.order,
+      earnedPoints: result.earnedPoints,
+      updatedMenu: result.updatedMenu
+    });
+  } catch (err) {
+    console.error('[Payment Verify Error]:', err);
+    return res.status(500).json({ success: false, message: 'Payment verification failed.' });
+  }
+});
+
+// Webhook endpoint for gateway/automated payment settlement
+app.post('/api/payments/webhook', async (req, res) => {
+  try {
+    const { paymentId, status, transactionRef } = req.body || {};
+    if (!paymentId) {
+      return res.status(400).json({ success: false, message: 'paymentId is required.' });
+    }
+
+    const session = isDbConnected
+      ? await PaymentSession.findOne({ paymentId })
+      : inMemoryPayments.get(paymentId);
+
+    if (!session) {
+      return res.status(404).json({ success: false, message: 'Payment session not found.' });
+    }
+
+    if (status === 'FAILED') {
+      session.status = 'FAILED';
+      if (isDbConnected) await session.save();
+      return res.json({ success: true, status: 'FAILED' });
+    }
+
+    const result = await completeVerifiedPayment(session, transactionRef || `GW-${Date.now()}`);
+    if (!result.ok) {
+      return res.status(result.statusCode || 400).json({ success: false, code: result.code, message: result.message });
+    }
+
+    return res.json({ success: true, status: 'PAID', order: result.order });
+  } catch (err) {
+    console.error('[Payment Webhook Error]:', err);
+    return res.status(500).json({ success: false, message: 'Webhook processing error.' });
   }
 });
 
@@ -2281,7 +2630,10 @@ app.get('/', (req, res) => {
       verifyOtp: '/api/auth/verify-otp',
       register: '/api/auth/register',
       orders: '/api/orders',
-      adminSales: '/api/admin/sales'
+      adminSales: '/api/admin/sales',
+      paymentsInitiate: '/api/payments/initiate',
+      paymentStatus: '/api/payments/:paymentId/status',
+      paymentVerify: '/api/payments/:paymentId/verify'
     }
   });
 });
