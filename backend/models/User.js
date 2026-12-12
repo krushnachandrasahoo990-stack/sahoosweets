@@ -5,9 +5,9 @@ const addressSchema = new mongoose.Schema({
   name: { type: String, required: true },
   phone: { type: String, required: true },
   address: { type: String, required: true },
-  city: { type: String, default: 'Puri' },
+  city: { type: String, default: 'Gop, Puri' },
   state: { type: String, default: 'Odisha' },
-  pin: { type: String, default: '752001' },
+  pin: { type: String, default: '752110' },
   isDefault: { type: Boolean, default: false }
 }, { _id: false });
 
@@ -29,11 +29,13 @@ const rewardTxSchema = new mongoose.Schema({
 
 const userSchema = new mongoose.Schema({
   identifier: { type: String, required: true, unique: true, lowercase: true, trim: true, index: true },
-  name: { type: String, default: 'Sahoo Sweets Customer' },
-  phone: { type: String },
-  email: { type: String },
-  password: { type: String },
+  name: { type: String, default: 'Sahoo Sweets Customer', trim: true },
+  phone: { type: String, default: '' },
+  email: { type: String, default: '', lowercase: true, trim: true },
+  password: { type: String, default: '' }, // scrypt salted hash
   role: { type: String, enum: ['customer', 'admin'], default: 'customer' },
+  isVerified: { type: Boolean, default: true },
+  lastLoginAt: { type: Date, default: Date.now },
   walletBalance: { type: Number, default: 250 },
   rewardPoints: { type: Number, default: 350 },
   addresses: { type: [addressSchema], default: [

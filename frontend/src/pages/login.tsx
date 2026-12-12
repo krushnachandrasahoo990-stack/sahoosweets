@@ -3,7 +3,7 @@ import {
   ArrowLeft, User, ShieldCheck, Lock, Eye, EyeOff, 
   AlertCircle, Smartphone, Mail, Sparkles, KeyRound, Loader2, CheckCircle2, RotateCcw 
 } from 'lucide-react';
-import { sendOtpApi, verifyOtpApi, registerAccountApi, checkHealthApi } from '../services/api';
+import { sendOtpApi, verifyOtpApi, registerAccountApi, checkHealthApi, verifyAdminPinApi } from '../services/api';
 
 interface LoginProps {
   onLoginSuccess: (role: 'customer' | 'admin') => void;
@@ -427,46 +427,34 @@ export default function Login({ onLoginSuccess }: LoginProps) {
               <p className="text-[11px] text-gray-500 font-medium">Valid for 5 minutes.</p>
             </div>
 
-            {/* Branded Delivery, Spam Guidance, or Offline Test Mode Notice */}
+            {/* Branded Delivery or Spam Guidance Notice (ZERO OTP SCREEN EXPOSURE) */}
             {isOfflineMode ? (
               <div className="mt-3 p-3.5 bg-amber-50 border border-amber-300 rounded-2xl text-left space-y-2.5 animate-fadeIn">
                 <div className="flex items-center space-x-1.5 text-xs font-black text-amber-950">
                   <AlertCircle className="w-4 h-4 text-amber-700 shrink-0" />
-                  <span>Server Waking Up / Offline Mode</span>
+                  <span>Server Waking Up / Connection Interrupted</span>
                 </div>
                 <p className="text-[11px] text-amber-900 leading-relaxed">
-                  The Sahoo Sweets backend server (Render free tier) may be waking up from sleep (~30-60s) or offline. You can click <strong>Retry Connection</strong> once awake, or explore all storefront and admin features right away using test code <strong className="font-mono bg-amber-200 px-1.5 py-0.5 rounded text-black font-black">123456</strong>.
+                  The Sahoo Sweets backend server (Render free tier) may be waking up from sleep (~30-60s). Please wait a moment and click <strong>Retry Connection</strong> to receive your OTP.
                 </p>
-                <div className="flex flex-col sm:flex-row gap-2 pt-0.5">
-                  <button
-                    type="button"
-                    onClick={() => triggerOtpFlow(authType)}
-                    disabled={isSendingOtp}
-                    className="flex-1 py-2 px-3 bg-amber-600 hover:bg-amber-700 text-white text-xs font-black rounded-xl transition cursor-pointer shadow-sm flex items-center justify-center space-x-1"
-                  >
-                    {isSendingOtp ? (
-                      <>
-                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                        <span>Connecting...</span>
-                      </>
-                    ) : (
-                      <>
-                        <RotateCcw className="w-3.5 h-3.5" />
-                        <span>Retry Connection</span>
-                      </>
-                    )}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setOtpDigits(['1', '2', '3', '4', '5', '6']);
-                      setVerifyError('');
-                    }}
-                    className="flex-1 py-2 px-3 bg-black hover:bg-gray-800 text-amber-400 text-xs font-black rounded-xl transition cursor-pointer shadow-sm flex items-center justify-center space-x-1"
-                  >
-                    <span>⚡ Auto-Fill 123456</span>
-                  </button>
-                </div>
+                <button
+                  type="button"
+                  onClick={() => triggerOtpFlow(authType)}
+                  disabled={isSendingOtp}
+                  className="w-full py-2 px-3 bg-amber-600 hover:bg-amber-700 text-white text-xs font-black rounded-xl transition cursor-pointer shadow-sm flex items-center justify-center space-x-1"
+                >
+                  {isSendingOtp ? (
+                    <>
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      <span>Connecting...</span>
+                    </>
+                  ) : (
+                    <>
+                      <RotateCcw className="w-3.5 h-3.5" />
+                      <span>Retry Connection</span>
+                    </>
+                  )}
+                </button>
               </div>
             ) : deliveryType === 'email' ? (
               <div className="mt-3 p-3 bg-emerald-50 border border-emerald-300 rounded-2xl text-left space-y-1.5 animate-fadeIn">
@@ -819,14 +807,30 @@ export default function Login({ onLoginSuccess }: LoginProps) {
 
                 <button
                   type="button"
-                  onClick={() => {
-                    const target = loginId.trim() || 'demo@sahoosweets.in';
-                    localStorage.setItem('isAuthenticated', 'true');
-                    localStorage.setItem('userPhone', target);
-                    localStorage.setItem('userRole', loginRole);
+                  onClick={async () => {
+                    const target = loginId.trim() || (loginRole === 'admin' ? 'admin@sahoosweets.in' : '8763332962');
+                    if (loginRole === 'admin') {
+                      setIsSendingOtp(true);
+                      setLoginError('');
+                      const pinRes = await verifyAdminPinApi(adminPin.trim(), target);
+                      setIsSendingOtp(false);
+                      if (!pinRes.success) {
+                        setLoginError(pinRes.message || 'Invalid Admin Security PIN.');
+                        return;
+                      }
+                      try {
+                        if (pinRes.token) localStorage.setItem('authToken', pinRes.token);
+                      } catch {}
+                    }
+                    try {
+                      localStorage.setItem('isAuthenticated', 'true');
+                      localStorage.setItem('userPhone', target);
+                      localStorage.setItem('userRole', loginRole);
+                    } catch {}
                     onLoginSuccess(loginRole);
                   }}
-                  className="w-full mt-1 py-2.5 bg-black hover:bg-gray-800 text-amber-400 font-black text-xs rounded-xl shadow-md transition cursor-pointer flex items-center justify-center space-x-1.5"
+                  disabled={isSendingOtp}
+                  className="w-full mt-1 py-2.5 bg-black hover:bg-gray-800 text-amber-400 font-black text-xs rounded-xl shadow-md transition cursor-pointer flex items-center justify-center space-x-1.5 disabled:opacity-50"
                 >
                   <Sparkles className="w-3.5 h-3.5" />
                   <span>⚡ 1-Click Instant Access ({loginRole === 'admin' ? 'Admin Portal' : 'Customer Store'})</span>

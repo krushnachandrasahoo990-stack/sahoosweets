@@ -13,6 +13,8 @@ import LiveTrackingModal from '../components/LiveTrackingModal';
 import RatingModal from '../components/RatingModal';
 import {
   getSweetsMenu,
+  createMenuItemApi,
+  updateMenuItemStockApi,
   toggleMenuItemStockApi,
   fetchOrdersApi,
   createOrderApi,
@@ -32,7 +34,7 @@ interface DashboardProps {
 }
 
 export default function Dashboard({ userRole = 'customer', onLogout, onSwitchRole }: DashboardProps) {
-  const allProducts = [
+  const defaultProducts = [
     { id: "sw1", name: "Pahala Style Rosgola", category: "sweets", badge: "BESTSELLER", rating: 4.9, reviews: "260+", desc: "Super spongy, melt-in-mouth cottage cheese balls soaked in authentic warm sugar syrup.", img: "https://encrypted-tbn0.gstatic.com/images?q=tbn:ANd9GcQtwZakNUCDCTGm30bOrOk45IbALQwlXluQBXtq3uCQ-w&s=10", variants: [{ label: "1 Pc", price: 10 }, { label: "250g", price: 90 }, { label: "500g", price: 175 }, { label: "1 Kg", price: 350 }] },
     { id: "sw2", name: "Shahi Gulab Jamun", category: "sweets", badge: "HOT SWEET", rating: 4.8, reviews: "190+", desc: "Deep-fried golden khoya dumplings simmered in fragrant cardamom sugar syrup.", img: "https://encrypted-tbn0.gstatic.com/images?q=tbn:ANd9GcRZI8sJv8_Go96Hn3rFD6JiVIElf8mCd1i2bg2uu2E2CA&s=10", variants: [{ label: "1 Pc", price: 10 }, { label: "250g", price: 90 }, { label: "500g", price: 175 }, { label: "1 Kg", price: 350 }] },
     { id: "sw3", name: "Authentic Cheese Cake", category: "sweets", badge: "NAYAGARH PRIDE", rating: 5.0, reviews: "340+", desc: "Traditional Chhena Podo slow-baked with caramelized crust, cashews & raisins.", img: "https://encrypted-tbn0.gstatic.com/images?q=tbn:ANd9GcQ3N0k9IvzdjBRP3o_1KtoEo8HXx-LZkLdxDxy5Nauvng&s=10", variants: [{ label: "100g", price: 40 }, { label: "250g", price: 100 }, { label: "500g", price: 200 }, { label: "1 Kg", price: 400 }] },
@@ -60,6 +62,29 @@ export default function Dashboard({ userRole = 'customer', onLogout, onSwitchRol
     { id: "bf11", name: "Authentic Odia Dalma", category: "breakfast", badge: "PURI PRIDE", rating: 4.9, reviews: "320+", desc: "Nutritious toor dal cooked with raw papaya, pumpkin, brinjal, tempered with pure ghee & roasted cumin.", img: "https://encrypted-tbn0.gstatic.com/images?q=tbn:ANd9GcQUKmTSG3K7RgZQuGVNi3fjnhC8GiA84PsYpyNFKNKHfyEWN_t8QbTDTeqK&s=10", variants: [{ label: "1 Plate", price: 20 }, { label: "2 Plates", price: 40 }] },
     { id: "bf12", name: "Odia Special Gulugula", category: "breakfast", badge: "HOT MORNING", rating: 4.8, reviews: "190+", desc: "Fluffy and sweet deep-fried whole wheat fritters infused with fennel seeds and jaggery.", img: "https://encrypted-tbn0.gstatic.com/images?q=tbn:ANd9GcQFVq7GcPq4_03kCtWyfe3vMla8ffXunRs1PJKmNSruEQ&s=10", variants: [{ label: "1 Pc", price: 5 }, { label: "2 Pcs", price: 10 }, { label: "4 Pcs", price: 20 }] }
   ];
+
+  const [allProducts, setAllProducts] = useState<any[]>(() =>
+    defaultProducts.map(p => ({
+      ...p,
+      stockQuantity: p.category === 'sweets' ? 120 : 100,
+      unit: p.variants?.[0]?.label?.toLowerCase().includes('plate') ? 'plate' : 'pcs',
+      lowStockThreshold: 15,
+      totalSold: 0,
+      isAvailable: true
+    }))
+  );
+
+  // Admin stock & new item creation states
+  const [stockDrafts, setStockDrafts] = useState<{ [id: string]: string }>({});
+  const [showAddMenuItem, setShowAddMenuItem] = useState(false);
+  const [newItemName, setNewItemName] = useState('');
+  const [newItemCategory, setNewItemCategory] = useState<'sweets' | 'breakfast'>('sweets');
+  const [newItemPrice, setNewItemPrice] = useState('20');
+  const [newItemVariant, setNewItemVariant] = useState('1 Pc');
+  const [newItemStock, setNewItemStock] = useState('50');
+  const [newItemUnit, setNewItemUnit] = useState('pcs');
+  const [newItemDesc, setNewItemDesc] = useState('');
+  const [adminActionMsg, setAdminActionMsg] = useState('');
 
   const [favorites, setFavorites] = useState<string[]>(() => {
     try { return JSON.parse(localStorage.getItem('sahooSweetsFavorites') || '[]'); } catch { return []; }
@@ -245,10 +270,13 @@ export default function Dashboard({ userRole = 'customer', onLogout, onSwitchRol
       }
     }).catch(() => {});
 
-    // 3. Fetch Menu & Stock Status
+    // 3. Fetch Menu & Stock Status from MongoDB
     getSweetsMenu().then((items: any) => {
       if (Array.isArray(items) && items.length > 0) {
-        const outOfStockIds = items.filter((it: any) => it.isAvailable === false).map((it: any) => it.id);
+        setAllProducts(items);
+        const outOfStockIds = items
+          .filter((it: any) => it.isAvailable === false || (typeof it.stockQuantity === 'number' && it.stockQuantity <= 0))
+          .map((it: any) => it.id);
         setOutOfStockItems(outOfStockIds);
       }
     }).catch(() => {});
@@ -326,14 +354,66 @@ export default function Dashboard({ userRole = 'customer', onLogout, onSwitchRol
   };
 
   // Toggle item in-stock status (Admin function)
-  const toggleItemStock = (id: string) => {
+  const toggleItemStock = async (id: string) => {
     setOutOfStockItems(prev => {
       const exists = prev.includes(id);
       return exists ? prev.filter(x => x !== id) : [...prev, id];
     });
 
-    // Async sync with Backend MongoDB
-    toggleMenuItemStockApi(id).catch(() => {});
+    const res = await toggleMenuItemStockApi(id);
+    if (res?.item) {
+      setAllProducts(prev => prev.map(p => p.id === id ? res.item : p));
+    }
+  };
+
+  // Update item stock quantity directly in MongoDB (Admin function)
+  const handleSaveItemStock = async (item: any, overrideQty?: number) => {
+    const rawVal = overrideQty !== undefined ? overrideQty : Number(stockDrafts[item.id] ?? item.stockQuantity ?? 0);
+    const nextQty = Math.max(0, isNaN(rawVal) ? 0 : rawVal);
+    const res = await updateMenuItemStockApi(item.id, {
+      stockQuantity: nextQty,
+      isAvailable: nextQty > 0
+    });
+    if (res?.success && res.item) {
+      setAllProducts(prev => prev.map(p => p.id === item.id ? res.item : p));
+      setOutOfStockItems(prev =>
+        nextQty <= 0 ? Array.from(new Set([...prev, item.id])) : prev.filter(x => x !== item.id)
+      );
+      setStockDrafts(prev => {
+        const copy = { ...prev };
+        delete copy[item.id];
+        return copy;
+      });
+      setAdminActionMsg(`Updated ${item.name} stock to ${nextQty} ${res.item.unit || 'pcs'}.`);
+      setTimeout(() => setAdminActionMsg(''), 3000);
+    } else {
+      alert(res?.message || 'Unable to update stock.');
+    }
+  };
+
+  // Create new menu/stock item in MongoDB (Admin function)
+  const handleCreateMenuItem = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!newItemName.trim()) return;
+    const res = await createMenuItemApi({
+      name: newItemName.trim(),
+      category: newItemCategory,
+      price: Number(newItemPrice) || 20,
+      variantLabel: newItemVariant.trim() || '1 Pc',
+      stockQuantity: Number(newItemStock) || 50,
+      unit: newItemUnit.trim() || 'pcs',
+      desc: newItemDesc.trim()
+    });
+    if (res?.success && res.item) {
+      setAllProducts(prev => [...prev, res.item]);
+      setNewItemName('');
+      setNewItemDesc('');
+      setShowAddMenuItem(false);
+      setAdminActionMsg(`Added ${res.item.name} to MongoDB inventory!`);
+      setTimeout(() => setAdminActionMsg(''), 3500);
+    } else {
+      alert(res?.message || 'Failed to add menu item.');
+    }
   };
 
   const defaultAddrObj = (addressList || []).find((a: any) => a?.isDefault) || (addressList || [])[0] || {
@@ -557,19 +637,35 @@ export default function Dashboard({ userRole = 'customer', onLogout, onSwitchRol
     ? pastOrders.find((o: any) => o && typeof o.statusIndex === 'number' && o.statusIndex >= 0 && o.statusIndex < 4) 
     : null;
 
+  // Persist order to MongoDB & decrement stock before confirming checkout
+  const handlePlaceOrderBackend = async (newOrder: any) => {
+    const currentId = localStorage.getItem('userPhone') || '8763332962';
+    const res = await createOrderApi({
+      ...newOrder,
+      userIdentifier: currentId,
+      customerEmail: userProfile?.email || ''
+    });
+
+    if (res?.success) {
+      if (Array.isArray(res.updatedMenu) && res.updatedMenu.length > 0) {
+        setAllProducts(res.updatedMenu);
+        const outIds = res.updatedMenu
+          .filter((it: any) => it.isAvailable === false || (typeof it.stockQuantity === 'number' && it.stockQuantity <= 0))
+          .map((it: any) => it.id);
+        setOutOfStockItems(outIds);
+      }
+      return { success: true, order: res.order || newOrder };
+    }
+
+    return { success: false, message: res?.message || 'Unable to place order. Please check stock or retry.' };
+  };
+
   // Food delivery flow: right after order confirmation, jump to orders view and launch tracking!
-  const handleOrderSuccess = (newOrder: any) => {
-    setPastOrders((prev: any[]) => [newOrder, ...(Array.isArray(prev) ? prev : [])]);
+  const handleOrderSuccess = (confirmedOrder: any) => {
+    setPastOrders((prev: any[]) => [confirmedOrder, ...(Array.isArray(prev) ? prev : [])]);
     setIsCartOpen(false);
     setActivePanel('orders'); // Jump directly to Order Tracking view
-    setActiveTrackingOrder(newOrder); // Immediately launch live GPS tracking map
-
-    // Persist to Backend MongoDB
-    const currentId = localStorage.getItem('userPhone') || '8763332962';
-    createOrderApi({
-      ...newOrder,
-      userIdentifier: currentId
-    }).catch(() => {});
+    setActiveTrackingOrder(confirmedOrder); // Immediately launch live GPS tracking map
   };
 
   const handleRateOrderSubmit = (orderId: string, ratingVal: number, feedback: string) => {
@@ -955,7 +1051,17 @@ export default function Dashboard({ userRole = 'customer', onLogout, onSwitchRol
                               <span className="text-[10px] text-gray-400">{ord.date}</span>
                             </div>
                             <p className="text-xs font-extrabold text-gray-800">{ord.items}</p>
-                            <p className="text-[11px] text-gray-500">📍 {ord.address} • 💳 {ord.payment}</p>
+                            <p className="text-[11px] text-gray-600 font-semibold">
+                              👤 {ord.deliveryDetails?.recipientName || ord.customerName || 'Customer'} ({ord.deliveryDetails?.contactPhone || ord.customerPhone || 'N/A'})
+                            </p>
+                            <p className="text-[11px] text-gray-500">
+                              📍 {ord.address} • 💳 {ord.payment}
+                              {ord.paymentDetails?.paymentStatus && (
+                                <span className={`ml-1.5 px-1.5 py-0.5 rounded text-[9px] font-black uppercase ${ord.paymentDetails.paymentStatus === 'Paid' ? 'bg-emerald-100 text-emerald-800' : 'bg-amber-100 text-amber-800'}`}>
+                                  {ord.paymentDetails.paymentStatus}
+                                </span>
+                              )}
+                            </p>
                           </div>
 
                           <div className="flex flex-wrap items-center gap-2 self-end md:self-center">
@@ -1001,41 +1107,101 @@ export default function Dashboard({ userRole = 'customer', onLogout, onSwitchRol
                   </div>
                 </div>
 
-                {/* Kitchen Inventory In-Stock / Out-of-Stock Controller */}
+                {/* Kitchen Inventory & Persistent MongoDB Stock Controller */}
                 <div className="bg-white rounded-3xl p-5 sm:p-7 border border-gray-200 shadow-sm space-y-4">
-                  <div className="flex items-center justify-between border-b pb-3">
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b pb-3">
                     <div>
-                      <h3 className="text-base font-black text-gray-900 uppercase tracking-tight">Kitchen Item Stock Controller</h3>
-                      <p className="text-xs text-gray-500">Toggle sweet and snack availability in real-time</p>
+                      <h3 className="text-base font-black text-gray-900 uppercase tracking-tight">Kitchen Inventory & Stock Controller</h3>
+                      <p className="text-xs text-gray-500">Manage live stock quantities, low-stock alerts, and availability in MongoDB</p>
                     </div>
-                    <span className="text-xs font-black text-gray-600">
-                      {allProducts.length} Items Total
-                    </span>
+                    <div className="flex items-center space-x-2">
+                      <span className="text-xs font-black text-gray-600 bg-gray-100 px-2.5 py-1 rounded-lg">
+                        {allProducts.length} Items
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setShowAddMenuItem(!showAddMenuItem)}
+                        className="px-3 py-1.5 bg-black hover:bg-gray-800 text-amber-400 text-xs font-black rounded-xl transition cursor-pointer"
+                      >
+                        {showAddMenuItem ? 'Close Form' : '+ Add New Item'}
+                      </button>
+                    </div>
                   </div>
 
-                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+                  {adminActionMsg && (
+                    <div className="p-2.5 bg-emerald-50 border border-emerald-200 text-emerald-800 text-xs font-bold rounded-xl">
+                      ✓ {adminActionMsg}
+                    </div>
+                  )}
+
+                  {showAddMenuItem && (
+                    <form onSubmit={handleCreateMenuItem} className="p-4 bg-amber-50/60 border border-amber-300 rounded-2xl grid grid-cols-1 sm:grid-cols-3 gap-3">
+                      <input type="text" required placeholder="Sweet / Snack Name" value={newItemName} onChange={e => setNewItemName(e.target.value)} className="px-3 py-2 border border-amber-300 rounded-xl text-xs font-bold bg-white" />
+                      <select value={newItemCategory} onChange={e => setNewItemCategory(e.target.value as 'sweets' | 'breakfast')} className="px-3 py-2 border border-amber-300 rounded-xl text-xs font-bold bg-white">
+                        <option value="sweets">Sweets</option>
+                        <option value="breakfast">Breakfast & Snacks</option>
+                      </select>
+                      <input type="text" placeholder="Variant (e.g. 1 Kg, 1 Pc)" value={newItemVariant} onChange={e => setNewItemVariant(e.target.value)} className="px-3 py-2 border border-amber-300 rounded-xl text-xs font-bold bg-white" />
+                      <input type="number" min="1" required placeholder="Unit Price (₹)" value={newItemPrice} onChange={e => setNewItemPrice(e.target.value)} className="px-3 py-2 border border-amber-300 rounded-xl text-xs font-bold bg-white" />
+                      <input type="number" min="0" required placeholder="Initial Stock Qty" value={newItemStock} onChange={e => setNewItemStock(e.target.value)} className="px-3 py-2 border border-amber-300 rounded-xl text-xs font-bold bg-white" />
+                      <input type="text" placeholder="Unit (pcs, kg, plate)" value={newItemUnit} onChange={e => setNewItemUnit(e.target.value)} className="px-3 py-2 border border-amber-300 rounded-xl text-xs font-bold bg-white" />
+                      <input type="text" placeholder="Short description (optional)" value={newItemDesc} onChange={e => setNewItemDesc(e.target.value)} className="sm:col-span-2 px-3 py-2 border border-amber-300 rounded-xl text-xs font-bold bg-white" />
+                      <button type="submit" className="px-4 py-2 bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-black rounded-xl cursor-pointer">
+                        Save Item to MongoDB
+                      </button>
+                    </form>
+                  )}
+
+                  <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
                     {allProducts.map(item => {
-                      const isOut = (outOfStockItems || []).includes(item.id);
+                      const stockQty = typeof item.stockQuantity === 'number' ? item.stockQuantity : 100;
+                      const threshold = typeof item.lowStockThreshold === 'number' ? item.lowStockThreshold : 15;
+                      const isLow = stockQty > 0 && stockQty <= threshold;
+                      const isOut = (outOfStockItems || []).includes(item.id) || stockQty <= 0;
+                      const draftVal = stockDrafts[item.id] ?? String(stockQty);
+
                       return (
-                        <div key={item.id} className={`p-3 rounded-2xl border flex items-center justify-between transition ${isOut ? 'bg-rose-50/40 border-rose-200' : 'bg-gray-50 border-gray-200'}`}>
-                          <div className="flex items-center space-x-2.5 overflow-hidden">
-                            <img src={item.img} alt={item.name} className="w-10 h-10 rounded-xl object-cover shrink-0" />
-                            <div className="overflow-hidden">
-                              <h4 className="text-xs font-black text-gray-900 truncate">{item.name}</h4>
-                              <p className="text-[10px] text-gray-500">{item.category === 'sweets' ? 'Sweets (ମିଠା)' : 'Snacks'}</p>
+                        <div key={item.id} className={`p-3 rounded-2xl border space-y-2.5 transition ${isOut ? 'bg-rose-50/40 border-rose-200' : isLow ? 'bg-amber-50/60 border-amber-300' : 'bg-gray-50 border-gray-200'}`}>
+                          <div className="flex items-center justify-between gap-2">
+                            <div className="flex items-center space-x-2.5 overflow-hidden">
+                              <img src={item.img} alt={item.name} className="w-10 h-10 rounded-xl object-cover shrink-0" />
+                              <div className="overflow-hidden">
+                                <h4 className="text-xs font-black text-gray-900 truncate">{item.name}</h4>
+                                <p className="text-[10px] text-gray-500">
+                                  Sold: <strong>{item.totalSold || 0}</strong> • {isLow ? <span className="text-amber-700 font-black">Low Stock!</span> : item.unit || 'pcs'}
+                                </p>
+                              </div>
                             </div>
+                            <button
+                              onClick={() => toggleItemStock(item.id)}
+                              className={`px-2.5 py-1 rounded-xl text-[10px] font-black transition cursor-pointer shrink-0 ${
+                                isOut 
+                                  ? 'bg-rose-600 text-white shadow-xs' 
+                                  : 'bg-emerald-600 text-white shadow-xs'
+                              }`}
+                            >
+                              {isOut ? '🔴 Out' : '🟢 Active'}
+                            </button>
                           </div>
 
-                          <button
-                            onClick={() => toggleItemStock(item.id)}
-                            className={`px-3 py-1.5 rounded-xl text-xs font-black transition cursor-pointer shrink-0 ${
-                              isOut 
-                                ? 'bg-rose-600 text-white shadow-xs' 
-                                : 'bg-emerald-600 text-white shadow-xs'
-                            }`}
-                          >
-                            {isOut ? '🔴 Out of Stock' : '🟢 In Stock'}
-                          </button>
+                          <div className="flex items-center space-x-1.5 pt-1 border-t border-gray-200/70">
+                            <span className="text-[10px] font-bold text-gray-600">Stock:</span>
+                            <input
+                              type="number"
+                              min={0}
+                              value={draftVal}
+                              onChange={e => setStockDrafts(prev => ({ ...prev, [item.id]: e.target.value }))}
+                              className="w-16 px-2 py-1 border border-gray-300 rounded-lg text-xs font-black bg-white text-center"
+                            />
+                            <span className="text-[10px] text-gray-500 font-bold">{item.unit || 'pcs'}</span>
+                            <button
+                              type="button"
+                              onClick={() => handleSaveItemStock(item)}
+                              className="ml-auto px-2.5 py-1 bg-black hover:bg-gray-800 text-amber-400 text-[10px] font-black rounded-lg cursor-pointer"
+                            >
+                              Update
+                            </button>
+                          </div>
                         </div>
                       );
                     })}
@@ -1153,9 +1319,13 @@ export default function Dashboard({ userRole = 'customer', onLogout, onSwitchRol
                             <div className="absolute top-3 left-3 z-10 flex items-center space-x-1.5">
                               <VegBadge size="sm" />
                               <span className="text-white font-black text-[9px] px-2 py-0.5 rounded-full shadow" style={{ backgroundColor: '#c2b767' }}>{item.badge}</span>
-                              {isOut && (
+                              {isOut ? (
                                 <span className="bg-rose-600 text-white font-black text-[9px] px-2 py-0.5 rounded-full uppercase shadow">
                                   Sold Out
+                                </span>
+                              ) : typeof item.stockQuantity === 'number' && item.stockQuantity <= (item.lowStockThreshold ?? 15) && (
+                                <span className="bg-amber-600 text-white font-black text-[9px] px-2 py-0.5 rounded-full uppercase shadow">
+                                  Only {item.stockQuantity} left
                                 </span>
                               )}
                             </div>
@@ -1954,6 +2124,7 @@ export default function Dashboard({ userRole = 'customer', onLogout, onSwitchRol
         currentAddress={defaultAddrObj}
         onSelectAddress={setDefaultAddress}
         onAddNewAddressModal={() => setShowAddAddressModal(true)}
+        onPlaceOrder={handlePlaceOrderBackend}
         onOrderSuccess={handleOrderSuccess}
         sahooMoneyBalance={sahooMoneyBalance}
         rewardPoints={rewardPoints}

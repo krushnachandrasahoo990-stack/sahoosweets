@@ -38,6 +38,7 @@ interface CheckoutModalProps {
   currentAddress: Address;
   onSelectAddress: (addrId: number) => void;
   onAddNewAddressModal: () => void;
+  onPlaceOrder?: (order: any) => Promise<{ success: boolean; message?: string; order?: any }>;
   onOrderSuccess: (order: any) => void;
   sahooMoneyBalance?: number;
   rewardPoints?: number;
@@ -55,6 +56,7 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
   currentAddress,
   onSelectAddress,
   onAddNewAddressModal,
+  onPlaceOrder,
   onOrderSuccess,
   sahooMoneyBalance = 250,
   rewardPoints = 350,
@@ -63,6 +65,7 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
 }) => {
   // Navigation tabs in checkout
   const [checkoutStep, setCheckoutStep] = useState<'cart' | 'payment'>('cart');
+  const [checkoutError, setCheckoutError] = useState<string>('');
   const [showAddressPicker, setShowAddressPicker] = useState<boolean>(false);
   const [useSahooMoney, setUseSahooMoney] = useState<boolean>(false);
 
@@ -223,40 +226,70 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
     return `${mins}:${secs < 10 ? '0' : ''}${secs}`;
   };
 
-  // Place order
-  const handlePlaceOrder = () => {
-    if (cartData.length === 0) return;
+  // Place order with real backend validation & stock deduction
+  const handlePlaceOrder = async () => {
+    if (cartData.length === 0 || isProcessing) return;
 
+    setCheckoutError('');
     setIsProcessing(true);
 
+    const effectivePayMethod =
+      sahooMoneyApplied > 0 && finalPayable === 0 ? 'WALLET' : paymentMethod;
+
     const paymentLabel = 
-      sahooMoneyApplied > 0 && finalPayable === 0 ? `Sahoo Money (₹${sahooMoneyApplied})` :
+      sahooMoneyApplied > 0 && finalPayable === 0 ? `Sahoo Money Wallet (₹${sahooMoneyApplied})` :
       sahooMoneyApplied > 0 ? `Sahoo Money (₹${sahooMoneyApplied}) + ${paymentMethod}` :
       paymentMethod === 'UPI' ? `UPI (${selectedUpiApp}${customUpiId ? ' - ' + customUpiId : ''})` :
-      paymentMethod === 'CARD' ? `Credit/Debit Card (${cardNumber ? 'Ending ' + cardNumber.slice(-4) : 'Visa'})` :
+      paymentMethod === 'CARD' ? `Credit/Debit Card (${cardNumber ? 'Ending ' + cardNumber.slice(-4) : 'Card'})` :
       paymentMethod === 'WALLET' ? `Wallet (${selectedWallet})` :
       paymentMethod === 'NETBANKING' ? `Net Banking (${selectedBank})` :
       'Cash on Delivery (COD)';
 
-    const orderId = `SW-${Math.floor(100000 + Math.random() * 900000)}`;
+    const txRef =
+      paymentMethod === 'UPI' ? (customUpiId || selectedUpiApp) :
+      paymentMethod === 'CARD' ? (cardNumber ? `CARD-${cardNumber.slice(-4)}` : 'CARD') :
+      paymentMethod === 'WALLET' ? selectedWallet :
+      paymentMethod === 'NETBANKING' ? selectedBank :
+      effectivePayMethod === 'WALLET' ? 'SAHOO-WALLET' : 'COD';
+
+    const paymentStatus =
+      effectivePayMethod === 'COD' && finalPayable > 0 ? 'Pending' : 'Paid';
+
+    const orderId = `SS-${Math.floor(100000 + Math.random() * 900000)}`;
     const currentTime = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    const fullAddress = `${currentAddress.address}, ${currentAddress.city} - ${currentAddress.pin}`;
+    const deliveryNote = selectedInstructions.join(', ') + (customDeliveryNote ? ` (${customDeliveryNote})` : '');
 
     const newOrder = {
       id: orderId,
       date: `Today, ${currentTime}`,
       rawDate: new Date().toISOString(),
-      itemsList: cartData.map(c => ({
-        name: c.name,
-        qty: c.qty,
-        price: c.price,
-        img: c.img
-      })),
+      customerName: currentAddress.name || 'Customer',
+      customerPhone: currentAddress.phone || '8763332962',
+      itemsList: cartData.map(c => {
+        const variantMatch = String(c.name || '').match(/\(([^)]+)\)\s*$/);
+        const variant = variantMatch ? variantMatch[1] : '';
+        const unit = variant.toLowerCase().includes('kg') ? 'kg' : variant.toLowerCase().includes('g') ? 'g' : variant.toLowerCase().includes('plate') ? 'plate' : 'pcs';
+        return {
+          productId: c.id || '',
+          name: c.name,
+          variant,
+          unit,
+          qty: c.qty,
+          unitPrice: c.price,
+          price: c.price,
+          lineTotal: c.price * c.qty,
+          img: c.img
+        };
+      }),
       items: cartData.map(c => `${c.name} (x${c.qty})`).join(', '),
+      subtotal: itemTotal,
       itemTotal,
       deliveryFee,
       tip: selectedTip,
       platformFee,
       discount: totalDiscount,
+      grandTotal: finalPayable,
       total: finalPayable,
       sahooMoneyUsed: sahooMoneyApplied,
       pointsEarned: earnableRewardPoints,
@@ -269,9 +302,24 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
         "Delivered"
       ],
       payment: paymentLabel,
-      paymentMethod,
-      address: `${currentAddress.address}, ${currentAddress.city} - ${currentAddress.pin}`,
-      deliveryInstructions: selectedInstructions.join(', ') + (customDeliveryNote ? ` (${customDeliveryNote})` : ''),
+      paymentMethod: effectivePayMethod,
+      paymentDetails: {
+        paymentMethod: effectivePayMethod,
+        paymentStatus,
+        transactionRef: txRef,
+        amount: finalPayable,
+        walletAmountUsed: sahooMoneyApplied
+      },
+      address: fullAddress,
+      deliveryDetails: {
+        recipientName: currentAddress.name || 'Customer',
+        contactPhone: currentAddress.phone || '8763332962',
+        address: fullAddress,
+        landmark: '',
+        deliveryInstructions: deliveryNote,
+        deliveryStatus: 'Order Confirmed'
+      },
+      deliveryInstructions: deliveryNote,
       cookingInstruction: cookingInstruction || 'Pack securely in traditional sweet box',
       partner: {
         name: "Ramesh Kumar",
@@ -284,6 +332,19 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
       estimatedMinutes: 28
     };
 
+    let savedOrder = newOrder;
+    if (onPlaceOrder) {
+      const result = await onPlaceOrder(newOrder);
+      if (!result || !result.success) {
+        setIsProcessing(false);
+        setCheckoutError(result?.message || 'Unable to place order. Please check stock or connection.');
+        return;
+      }
+      if (result.order) {
+        savedOrder = result.order;
+      }
+    }
+
     if (sahooMoneyApplied > 0 && onDeductSahooMoney) {
       onDeductSahooMoney(sahooMoneyApplied);
     }
@@ -291,17 +352,15 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
       onEarnRewardPoints(earnableRewardPoints);
     }
 
+    setIsProcessing(false);
+    setIsSuccessScreen(true);
+
     setTimeout(() => {
-      setIsProcessing(false);
-      setIsSuccessScreen(true);
-      
-      setTimeout(() => {
-        onOrderSuccess(newOrder);
-        onClearCart();
-        setIsSuccessScreen(false);
-        onClose();
-      }, 1600);
-    }, 1200);
+      onOrderSuccess(savedOrder);
+      onClearCart();
+      setIsSuccessScreen(false);
+      onClose();
+    }, 1500);
   };
 
   return (
@@ -1184,6 +1243,17 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
             </div>
           )}
         </div>
+
+        {/* ERROR BANNER FOR STOCK / CONNECTION ISSUES */}
+        {checkoutError && (
+          <div className="mx-5 mb-2 p-3 bg-rose-50 border border-rose-300 rounded-2xl flex items-start space-x-2 shrink-0">
+            <AlertCircle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+            <p className="text-xs font-bold text-rose-800 leading-snug flex-1">{checkoutError}</p>
+            <button type="button" onClick={() => setCheckoutError('')} className="text-rose-500 hover:text-rose-800 cursor-pointer">
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+        )}
 
         {/* STICKY BOTTOM CHECKOUT ACTION BAR */}
         <div className="bg-white border-t px-5 py-3.5 shrink-0 shadow-lg flex items-center justify-between gap-4">

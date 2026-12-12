@@ -12,6 +12,7 @@ const MenuItem = require('./models/MenuItem');
 const Order = require('./models/Order');
 const User = require('./models/User');
 const OtpSession = require('./models/OtpSession');
+const AuthSession = require('./models/AuthSession');
 
 let nodemailer = null;
 try {
@@ -78,13 +79,114 @@ app.options('*', cors(corsOptions));
 
 app.use(express.json());
 
-// Authorized Admin Security PIN
+// Authorized Admin Security PIN & Token Secret
 const ADMIN_ACCESS_PIN = process.env.ADMIN_ACCESS_PIN || '9900';
+const JWT_SECRET = process.env.JWT_SECRET || 'sahoo_sweets_dev_secret_key_2026';
+
+// Password Hashing & Verification (Node built-in scrypt)
+function hashPassword(password) {
+  if (!password) return '';
+  const salt = crypto.randomBytes(16).toString('hex');
+  const hash = crypto.scryptSync(String(password), salt, 64).toString('hex');
+  return `${salt}:${hash}`;
+}
+
+function verifyPassword(password, storedHash) {
+  if (!password || !storedHash || !storedHash.includes(':')) return false;
+  const [salt, keyHex] = storedHash.split(':');
+  const derived = crypto.scryptSync(String(password), salt, 64);
+  const storedBuf = Buffer.from(keyHex, 'hex');
+  if (derived.length !== storedBuf.length) return false;
+  return crypto.timingSafeEqual(derived, storedBuf);
+}
+
+// HMAC-SHA256 Signed Session Tokens
+function signAuthToken(payload) {
+  const data = Buffer.from(JSON.stringify({ ...payload, iat: Date.now(), exp: Date.now() + 7 * 24 * 60 * 60 * 1000 })).toString('base64url');
+  const sig = crypto.createHmac('sha256', JWT_SECRET).update(data).digest('base64url');
+  return `${data}.${sig}`;
+}
+
+function verifyAuthToken(token) {
+  if (!token || typeof token !== 'string' || !token.includes('.')) return null;
+  try {
+    const [data, sig] = token.split('.');
+    const expectedSig = crypto.createHmac('sha256', JWT_SECRET).update(data).digest('base64url');
+    if (sig !== expectedSig) return null;
+    const decoded = JSON.parse(Buffer.from(data, 'base64url').toString('utf8'));
+    if (decoded.exp && Date.now() > decoded.exp) return null;
+    return decoded;
+  } catch {
+    return null;
+  }
+}
+
+const inMemorySessions = new Map();
+
+async function createPersistentSession(user, role) {
+  const token = signAuthToken({
+    userId: user._id ? String(user._id) : undefined,
+    identifier: user.identifier,
+    role
+  });
+  const expiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000);
+  if (isDbConnected) {
+    try {
+      await AuthSession.create({
+        token,
+        userId: user._id || undefined,
+        identifier: user.identifier,
+        role,
+        expiresAt
+      });
+    } catch (err) {
+      console.warn('[AuthSession Warning]:', err.message);
+    }
+  } else {
+    inMemorySessions.set(token, { identifier: user.identifier, role, expiresAt: expiresAt.getTime() });
+  }
+  return token;
+}
+
+// Strict Role Protection Middleware for Admin Routes
+async function requireAdmin(req, res, next) {
+  try {
+    const adminPinHeader = req.headers['x-admin-pin'] || req.headers['admin-pin'];
+    if (adminPinHeader && String(adminPinHeader).trim() === ADMIN_ACCESS_PIN) {
+      req.auth = { role: 'admin', identifier: 'admin-pin' };
+      return next();
+    }
+
+    const authHeader = req.headers.authorization || '';
+    const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+    if (!token) {
+      return res.status(403).json({
+        success: false,
+        code: 'ADMIN_AUTH_REQUIRED',
+        message: 'Admin authorization required for this action.'
+      });
+    }
+
+    const decoded = verifyAuthToken(token);
+    if (!decoded || decoded.role !== 'admin') {
+      return res.status(403).json({
+        success: false,
+        code: 'ADMIN_FORBIDDEN',
+        message: 'Access denied. Only authorized Admin accounts can perform this operation.'
+      });
+    }
+
+    req.auth = decoded;
+    return next();
+  } catch (err) {
+    return res.status(403).json({ success: false, message: 'Admin authorization failed.' });
+  }
+}
 
 // -----------------------------------------------------------------------------
 // SEED MENU DATA (25 Authentic Odia Sweets & Breakfast Snacks)
 // -----------------------------------------------------------------------------
-const initialMenuItems = [
+const rawSeedMenuItems = [
   { id: "sw1", name: "Pahala Style Rosgola", category: "sweets", badge: "BESTSELLER", rating: 4.9, reviews: "260+", desc: "Super spongy, melt-in-mouth cottage cheese balls soaked in authentic warm sugar syrup.", img: "https://encrypted-tbn0.gstatic.com/images?q=tbn:ANd9GcQtwZakNUCDCTGm30bOrOk45IbALQwlXluQBXtq3uCQ-w&s=10", variants: [{ label: "1 Pc", price: 10 }, { label: "250g", price: 90 }, { label: "500g", price: 175 }, { label: "1 Kg", price: 350 }], isAvailable: true },
   { id: "sw2", name: "Shahi Gulab Jamun", category: "sweets", badge: "HOT SWEET", rating: 4.8, reviews: "190+", desc: "Deep-fried golden khoya dumplings simmered in fragrant cardamom sugar syrup.", img: "https://encrypted-tbn0.gstatic.com/images?q=tbn:ANd9GcRZI8sJv8_Go96Hn3rFD6JiVIElf8mCd1i2bg2uu2E2CA&s=10", variants: [{ label: "1 Pc", price: 10 }, { label: "250g", price: 90 }, { label: "500g", price: 175 }, { label: "1 Kg", price: 350 }], isAvailable: true },
   { id: "sw3", name: "Authentic Cheese Cake", category: "sweets", badge: "NAYAGARH PRIDE", rating: 5.0, reviews: "340+", desc: "Traditional Chhena Podo slow-baked with caramelized crust, cashews & raisins.", img: "https://encrypted-tbn0.gstatic.com/images?q=tbn:ANd9GcQ3N0k9IvzdjBRP3o_1KtoEo8HXx-LZkLdxDxy5Nauvng&s=10", variants: [{ label: "100g", price: 40 }, { label: "250g", price: 100 }, { label: "500g", price: 200 }, { label: "1 Kg", price: 400 }], isAvailable: true },
@@ -112,6 +214,27 @@ const initialMenuItems = [
   { id: "bf11", name: "Authentic Odia Dalma", category: "breakfast", badge: "PURI PRIDE", rating: 4.9, reviews: "320+", desc: "Nutritious toor dal cooked with raw papaya, pumpkin, brinjal, tempered with pure ghee & roasted cumin.", img: "https://encrypted-tbn0.gstatic.com/images?q=tbn:ANd9GcQUKmTSG3K7RgZQuGVNi3fjnhC8GiA84PsYpyNFKNKHfyEWN_t8QbTDTeqK&s=10", variants: [{ label: "1 Plate", price: 20 }, { label: "2 Plates", price: 40 }], isAvailable: true },
   { id: "bf12", name: "Odia Special Gulugula", category: "breakfast", badge: "HOT MORNING", rating: 4.8, reviews: "190+", desc: "Fluffy and sweet deep-fried whole wheat fritters infused with fennel seeds and jaggery.", img: "https://encrypted-tbn0.gstatic.com/images?q=tbn:ANd9GcQFVq7GcPq4_03kCtWyfe3vMla8ffXunRs1PJKmNSruEQ&s=10", variants: [{ label: "1 Pc", price: 5 }, { label: "2 Pcs", price: 10 }, { label: "4 Pcs", price: 20 }], isAvailable: true }
 ];
+
+function inferUnitFromLabel(label = '') {
+  const l = String(label).toLowerCase();
+  if (l.includes('kg')) return 'kg';
+  if (l.includes('g')) return 'g';
+  if (l.includes('plate')) return 'plate';
+  return 'pcs';
+}
+
+const initialMenuItems = rawSeedMenuItems.map(item => ({
+  ...item,
+  stockQuantity: item.category === 'sweets' ? 120 : 100,
+  unit: item.variants?.[0]?.label?.toLowerCase().includes('plate') ? 'plate' : 'pcs',
+  lowStockThreshold: 15,
+  totalSold: 0,
+  variants: (item.variants || []).map(v => ({
+    ...v,
+    stockQuantity: 40,
+    unit: inferUnitFromLabel(v.label)
+  }))
+}));
 
 // -----------------------------------------------------------------------------
 // IN-MEMORY STORAGE FALLBACK (Active when MongoDB is not connected)
@@ -172,10 +295,11 @@ inMemoryUsers.set('8763332962', {
 });
 
 // -----------------------------------------------------------------------------
-// MONGODB CONNECTION & AUTO-SEEDING
+// MONGODB CONNECTION & AUTO-SEEDING (Targeting `sahoosweets` database)
 // -----------------------------------------------------------------------------
 async function connectToDatabase() {
   const mongoUri = process.env.MONGODB_URI;
+  const dbName = process.env.MONGODB_DB_NAME || 'sahoosweets';
   if (!mongoUri) {
     console.warn('⚠️ [MongoDB] MONGODB_URI not provided. Running in high-speed in-memory database fallback mode.');
     return;
@@ -184,27 +308,66 @@ async function connectToDatabase() {
   try {
     mongoose.set('strictQuery', false);
     await mongoose.connect(mongoUri, {
+      dbName,
       serverSelectionTimeoutMS: 5000,
       autoIndex: true
     });
     isDbConnected = true;
-    console.log('✅ [MongoDB] Successfully connected to MongoDB database!');
+    console.log(`✅ [MongoDB] Successfully connected to MongoDB database "${dbName}"!`);
 
-    // Auto-seed Menu Items if collection is empty
+    mongoose.connection.on('disconnected', () => {
+      isDbConnected = false;
+      console.warn('⚠️ [MongoDB] Disconnected from MongoDB.');
+    });
+    mongoose.connection.on('reconnected', () => {
+      isDbConnected = true;
+      console.log('✅ [MongoDB] Reconnected to MongoDB.');
+    });
+
+    // Auto-seed Menu Items with inventory stock if collection is empty
     const count = await MenuItem.countDocuments();
     if (count === 0) {
-      console.log('🌱 [MongoDB] Seeding 25 authentic Odia sweets & breakfast items...');
+      console.log('🌱 [MongoDB] Seeding 25 authentic Odia sweets & breakfast items with stock...');
       await MenuItem.insertMany(initialMenuItems);
-      console.log('✅ [MongoDB] Menu items successfully seeded into database!');
+      console.log('✅ [MongoDB] Menu items & inventory successfully seeded into database!');
     } else {
-      console.log(`📦 [MongoDB] Database contains ${count} menu items.`);
+      // Backfill stockQuantity/unit/lowStockThreshold on existing documents if missing
+      await MenuItem.updateMany(
+        { stockQuantity: { $exists: false } },
+        { $set: { stockQuantity: 100, unit: 'pcs', lowStockThreshold: 15, totalSold: 0 } }
+      );
+      console.log(`📦 [MongoDB] Database "${dbName}" contains ${count} menu items.`);
     }
 
-    // Auto-seed demo user if none exists
+    // Auto-seed default user if none exists
     const userCount = await User.countDocuments();
     if (userCount === 0) {
       await User.create(inMemoryUsers.get('8763332962'));
       console.log('👤 [MongoDB] Default user profile initialized.');
+    }
+
+    // Auto-seed sample order if none exists
+    const orderCount = await Order.countDocuments();
+    if (orderCount === 0 && inMemoryOrders.length > 0) {
+      await Order.create({
+        ...inMemoryOrders[0],
+        subtotal: inMemoryOrders[0].itemTotal,
+        grandTotal: inMemoryOrders[0].total,
+        paymentMethod: 'COD',
+        paymentDetails: {
+          paymentMethod: 'COD',
+          paymentStatus: 'Pending',
+          amount: inMemoryOrders[0].total,
+          walletAmountUsed: 0
+        },
+        deliveryDetails: {
+          recipientName: inMemoryOrders[0].customerName,
+          contactPhone: inMemoryOrders[0].customerPhone,
+          address: inMemoryOrders[0].address,
+          deliveryStatus: inMemoryOrders[0].status
+        }
+      });
+      console.log('🧾 [MongoDB] Initial order record initialized.');
     }
   } catch (err) {
     isDbConnected = false;
@@ -252,6 +415,12 @@ function parseAndValidateIdentifier(input) {
   }
 
   return null;
+}
+
+function normalizeUserKey(input) {
+  if (!input || typeof input !== 'string') return '';
+  const parsed = parseAndValidateIdentifier(input);
+  return parsed ? parsed.normalized : input.trim().toLowerCase();
 }
 
 function isRateLimited(identifier) {
@@ -406,19 +575,21 @@ async function sendEmailOtp(email, otp, type = 'Login') {
       html: htmlContent
     });
 
-    console.log(`[Email Gateway - Brevo SMTP] Dispatched branded OTP to ${email}. MessageId:`, info.messageId);
+    const isGmail = smtpHost.includes('gmail');
+    const gatewayName = isGmail ? 'Gmail SMTP' : 'Brevo SMTP';
+    console.log(`[Email Gateway - ${gatewayName}] Dispatched branded OTP to ${email}. MessageId:`, info.messageId);
     return { 
       success: true, 
-      provider: 'brevo-smtp', 
+      provider: isGmail ? 'gmail-smtp' : 'brevo-smtp', 
       id: info.messageId,
       message: `OTP sent under "${senderName}" to ${email}. Please check your Inbox and Spam/Junk folder.` 
     };
   } catch (err) {
-    console.error('[Email Gateway Error - Brevo SMTP]:', err);
+    console.error('[Email Gateway Error]:', err);
     return {
       success: false,
       code: 'EMAIL_SEND_FAILED',
-      message: `Brevo SMTP Email delivery failed: ${err.message || 'Authentication error'}. Please check your Brevo SMTP_USER and SMTP_PASS in backend/.env.`
+      message: `SMTP Email delivery failed: ${err.message || 'Authentication error'}. Please check your SMTP_USER and SMTP_PASS in backend/.env.`
     };
   }
 }
@@ -476,17 +647,28 @@ async function sendSmsOtp(phoneNumber, otp) {
   const smsApiKey = process.env.FAST2SMS_API_KEY || process.env.SMS_API_KEY;
   if (smsApiKey) {
     try {
+      const fast2SmsRoute = (process.env.FAST2SMS_ROUTE || 'otp').toLowerCase();
+      const payload = fast2SmsRoute === 'q'
+        ? {
+            route: 'q',
+            message: `Your Sahoo Sweets verification code is ${otp}. Valid for 5 minutes.`,
+            language: 'english',
+            flash: 0,
+            numbers: phoneNumber
+          }
+        : {
+            route: 'otp',
+            variables_values: otp,
+            numbers: phoneNumber
+          };
+
       const response = await fetch('https://www.fast2sms.com/dev/bulkV2', {
         method: 'POST',
         headers: {
           'authorization': smsApiKey,
           'Content-Type': 'application/json'
         },
-        body: JSON.stringify({
-          route: 'otp',
-          variables_values: otp,
-          numbers: phoneNumber
-        })
+        body: JSON.stringify(payload)
       });
       const data = await response.json();
       if (!response.ok || !data.return) {
@@ -722,8 +904,8 @@ const handleRegister = async (req, res) => {
       });
     }
 
-    // 2. Validate Contact Identifier
-    const rawTarget = (email || identifier || phone || '').trim();
+    // 2. Validate Contact Identifier (prioritize explicit identifier so user-selected channel is respected)
+    const rawTarget = (identifier || email || phone || '').trim();
     if (!rawTarget) {
       return res.status(400).json({
         success: false,
@@ -843,27 +1025,25 @@ const handleRegister = async (req, res) => {
       lastSentAt: new Date(now)
     };
 
-    // 9. Dispatch Verification OTP
-    let deliveryResult = { success: true, provider: 'in-memory' };
+    // 9. Dispatch Verification OTP to the exact entered Email or Phone
+    let deliveryResult;
     if (identifierType === 'email') {
-      try {
-        deliveryResult = await sendEmailOtp(normalized, otp, 'Registration');
-      } catch (err) {
-        console.error('[Registration Email Gateway Error]:', err);
-        return res.status(500).json({
+      deliveryResult = await sendEmailOtp(normalized, otp, 'Registration');
+      if (!deliveryResult || !deliveryResult.success) {
+        return res.status(400).json({
           success: false,
-          code: 'EMAIL_DELIVERY_FAILED',
-          message: `Registration failed: Unable to deliver OTP email (${err.message || 'SMTP Error'}). Please verify your email address or SMTP credentials.`
+          code: deliveryResult?.code || 'EMAIL_DELIVERY_FAILED',
+          message: deliveryResult?.message || 'Unable to deliver verification OTP email. Please verify your email address or SMTP configuration.'
         });
       }
     } else {
       deliveryResult = await sendSmsOtp(normalized, otp);
-      if (!deliveryResult.success) {
+      if (!deliveryResult || !deliveryResult.success) {
         return res.status(400).json({
           success: false,
-          code: 'SMS_GATEWAY_NOT_CONFIGURED',
+          code: deliveryResult?.code || 'SMS_GATEWAY_NOT_CONFIGURED',
           canSwitchToEmail: true,
-          message: 'Mobile SMS gateway is not configured on the server. Please register using your Email Address to receive your 6-digit verification code.'
+          message: deliveryResult?.message || 'Mobile SMS gateway is not configured on the server. Please register using your Email Address to receive your 6-digit verification code.'
         });
       }
     }
@@ -924,31 +1104,44 @@ const handleVerifyOtp = async (req, res) => {
     const { normalized, display } = parsed;
     const cleanOtp = String(otp).trim();
 
-    // Development bypass master code for testing
+    // Development bypass master code for testing (only when NODE_ENV !== 'production')
     const isDev = process.env.NODE_ENV !== 'production';
     if (isDev && (cleanOtp === '123456' || cleanOtp === '1234')) {
-      const token = `ss_session_${Buffer.from(`${normalized}:${Date.now()}`).toString('base64')}`;
-      
+      let existingRecord = isDbConnected
+        ? await OtpSession.findOne({ identifier: normalized }).sort({ createdAt: -1 })
+        : inMemoryOtps.get(normalized);
+      const devRole = existingRecord?.role || 'customer';
+
       let user = null;
       if (isDbConnected) {
         user = await User.findOne({ identifier: normalized });
         if (!user) {
           user = await User.create({
             identifier: normalized,
-            name: normalized.includes('@') ? normalized.split('@')[0] : 'Sahoo Customer',
-            phone: normalized.includes('@') ? '' : normalized,
-            email: normalized.includes('@') ? normalized : ''
+            name: existingRecord?.name || (normalized.includes('@') ? normalized.split('@')[0] : 'Sahoo Customer'),
+            phone: existingRecord?.phone || (normalized.includes('@') ? '' : normalized),
+            email: existingRecord?.email || (normalized.includes('@') ? normalized : ''),
+            password: existingRecord?.password ? hashPassword(existingRecord.password) : '',
+            role: devRole,
+            isVerified: true,
+            lastLoginAt: new Date()
           });
+        } else {
+          user.lastLoginAt = new Date();
+          await user.save();
         }
       } else {
         user = inMemoryUsers.get(normalized) || {
           identifier: normalized,
-          name: 'Sahoo Customer',
-          role: 'customer',
+          name: existingRecord?.name || 'Sahoo Customer',
+          role: devRole,
           walletBalance: 250,
           rewardPoints: 350
         };
+        inMemoryUsers.set(normalized, user);
       }
+
+      const token = await createPersistentSession(user, user.role || devRole);
 
       return res.status(200).json({
         success: true,
@@ -956,7 +1149,7 @@ const handleVerifyOtp = async (req, res) => {
         token,
         user: {
           identifier: display,
-          role: user.role || 'customer',
+          role: user.role || devRole,
           name: user.name || 'Sahoo Customer',
           walletBalance: user.walletBalance,
           rewardPoints: user.rewardPoints
@@ -1036,7 +1229,8 @@ const handleVerifyOtp = async (req, res) => {
       inMemoryOtps.delete(normalized);
     }
 
-    // Find or create user in Database / Memory
+    // Find or create user in Database / Memory (with scrypt-hashed password)
+    const hashedRegPassword = regPassword ? hashPassword(regPassword) : '';
     let user = null;
     if (isDbConnected) {
       user = await User.findOne({ identifier: normalized });
@@ -1046,16 +1240,21 @@ const handleVerifyOtp = async (req, res) => {
           name: regName,
           phone: regPhone,
           email: regEmail,
-          password: regPassword,
+          password: hashedRegPassword,
           role: verifiedRole,
+          isVerified: true,
+          lastLoginAt: new Date(),
           walletBalance: 250,
           rewardPoints: 350
         });
-      } else if (regName || regPassword) {
+      } else {
         if (regName && regName !== 'Sahoo Customer') user.name = regName;
-        if (regPassword) user.password = regPassword;
+        if (hashedRegPassword) user.password = hashedRegPassword;
         if (regPhone) user.phone = regPhone;
         if (regEmail) user.email = regEmail;
+        if (verifiedRole === 'admin') user.role = 'admin';
+        user.isVerified = true;
+        user.lastLoginAt = new Date();
         await user.save();
       }
     } else {
@@ -1065,8 +1264,10 @@ const handleVerifyOtp = async (req, res) => {
           name: regName,
           phone: regPhone,
           email: regEmail,
-          password: regPassword,
+          password: hashedRegPassword,
           role: verifiedRole,
+          isVerified: true,
+          lastLoginAt: new Date(),
           walletBalance: 250,
           rewardPoints: 350,
           addresses: [
@@ -1076,26 +1277,31 @@ const handleVerifyOtp = async (req, res) => {
           rewardsHistory: [{ id: 1, type: 'earned', title: 'Signup Bonus Points', points: 350, date: new Date().toLocaleDateString() }],
           refunds: []
         });
-      } else if (regName || regPassword) {
+      } else {
         const u = inMemoryUsers.get(normalized);
         if (regName && regName !== 'Sahoo Customer') u.name = regName;
-        if (regPassword) u.password = regPassword;
+        if (hashedRegPassword) u.password = hashedRegPassword;
         if (regPhone) u.phone = regPhone;
         if (regEmail) u.email = regEmail;
+        if (verifiedRole === 'admin') u.role = 'admin';
+        u.lastLoginAt = new Date();
       }
       user = inMemoryUsers.get(normalized);
     }
 
-    const token = `ss_session_${Buffer.from(`${normalized}:${Date.now()}`).toString('base64')}`;
+    const token = await createPersistentSession(user, verifiedRole);
 
     return res.status(200).json({
       success: true,
       message: 'OTP verified successfully!',
       token,
       user: {
+        id: user._id ? String(user._id) : undefined,
         identifier: display,
         role: verifiedRole,
         name: user.name || (verifiedRole === 'admin' ? 'Sahoo Sweets Admin' : 'Sahoo Customer'),
+        phone: user.phone || '',
+        email: user.email || '',
         walletBalance: user.walletBalance ?? 250,
         rewardPoints: user.rewardPoints ?? 350
       }
@@ -1112,18 +1318,52 @@ const handleVerifyOtp = async (req, res) => {
 app.post('/api/auth/verify-otp', handleVerifyOtp);
 app.post('/api/verify-otp', handleVerifyOtp);
 
-// Admin PIN check route
-app.post('/api/auth/verify-admin-pin', (req, res) => {
-  const { pin } = req.body;
-  if (pin && pin.trim() === ADMIN_ACCESS_PIN) {
-    res.json({ success: true, message: 'Admin PIN authorized!' });
+// Admin PIN check route (issues signed Admin session token upon valid PIN)
+app.post('/api/auth/verify-admin-pin', async (req, res) => {
+  const { pin, identifier } = req.body;
+  if (pin && String(pin).trim() === ADMIN_ACCESS_PIN) {
+    const adminId = normalizeUserKey(identifier) || 'admin@sahoosweets.in';
+    let adminUser = { identifier: adminId, name: 'Sahoo Sweets Admin', role: 'admin' };
+    if (isDbConnected) {
+      const dbAdmin = await User.findOneAndUpdate(
+        { identifier: adminId },
+        { $setOnInsert: { identifier: adminId, name: 'Sahoo Sweets Admin', email: adminId.includes('@') ? adminId : '', role: 'admin', isVerified: true } },
+        { new: true, upsert: true }
+      );
+      adminUser = dbAdmin;
+    }
+    const token = await createPersistentSession(adminUser, 'admin');
+    return res.json({ success: true, token, role: 'admin', message: 'Admin PIN authorized!' });
   } else {
-    res.status(403).json({ success: false, message: 'Invalid Admin Access PIN! Default is 9900.' });
+    return res.status(403).json({ success: false, message: 'Invalid Admin Access PIN! Default is 9900.' });
+  }
+});
+
+// Verify current session token & return authenticated user profile
+app.get('/api/auth/me', async (req, res) => {
+  try {
+    const authHeader = req.headers.authorization || '';
+    const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+    const decoded = verifyAuthToken(token);
+    if (!decoded) {
+      return res.status(401).json({ success: false, message: 'Invalid or expired session token.' });
+    }
+    if (isDbConnected) {
+      const user = await User.findOne({ identifier: decoded.identifier }).select('-password');
+      if (!user) return res.status(404).json({ success: false, message: 'User not found.' });
+      return res.json({ success: true, user });
+    }
+    const memUser = inMemoryUsers.get(decoded.identifier);
+    if (!memUser) return res.status(404).json({ success: false, message: 'User not found.' });
+    const { password, ...safeUser } = memUser;
+    return res.json({ success: true, user: safeUser });
+  } catch (err) {
+    return res.status(500).json({ success: false, message: 'Failed to verify session.' });
   }
 });
 
 // =============================================================================
-// MENU APIS: 25 TRADITIONAL ITEMS + STOCK TOGGLE
+// MENU & INVENTORY APIS: PERSISTENT STOCK DETAILS + ADMIN CONTROLS
 // =============================================================================
 app.get('/api/menu', async (req, res) => {
   try {
@@ -1138,27 +1378,132 @@ app.get('/api/menu', async (req, res) => {
   }
 });
 
-app.patch('/api/menu/:id/toggle-stock', async (req, res) => {
+// Admin: Add new menu & stock item
+app.post('/api/menu', requireAdmin, async (req, res) => {
+  try {
+    const { name, category, badge, desc, img, price, variantLabel, variants, stockQuantity, unit, lowStockThreshold } = req.body;
+    if (!name || !name.trim()) {
+      return res.status(400).json({ success: false, message: 'Item name is required.' });
+    }
+    const validCat = category === 'breakfast' ? 'breakfast' : 'sweets';
+    const itemId = `${validCat === 'sweets' ? 'sw' : 'bf'}-${Date.now().toString().slice(-5)}`;
+    const qty = Number.isFinite(Number(stockQuantity)) ? Math.max(0, Number(stockQuantity)) : 50;
+    const itemUnit = (unit || 'pcs').trim();
+    const parsedVariants = Array.isArray(variants) && variants.length > 0
+      ? variants.map(v => ({
+          label: v.label || 'Standard',
+          price: Number(v.price) || 10,
+          stockQuantity: Number.isFinite(Number(v.stockQuantity)) ? Math.max(0, Number(v.stockQuantity)) : qty,
+          unit: v.unit || inferUnitFromLabel(v.label || itemUnit)
+        }))
+      : [{
+          label: variantLabel || (itemUnit === 'kg' ? '1 Kg' : itemUnit === 'plate' ? '1 Plate' : '1 Pc'),
+          price: Math.max(1, Number(price) || 20),
+          stockQuantity: qty,
+          unit: itemUnit
+        }];
+
+    const itemPayload = {
+      id: itemId,
+      name: name.trim(),
+      category: validCat,
+      badge: (badge || 'FRESH').trim(),
+      rating: 4.9,
+      reviews: 'New',
+      desc: (desc || 'Freshly prepared at Sahoo Sweets, Nagapur, Gop, Puri.').trim(),
+      img: (img || 'https://images.unsplash.com/photo-1601050690597-df0568f70950?w=600&auto=format&fit=crop&q=80').trim(),
+      variants: parsedVariants,
+      stockQuantity: qty,
+      unit: itemUnit,
+      lowStockThreshold: Number.isFinite(Number(lowStockThreshold)) ? Math.max(0, Number(lowStockThreshold)) : 10,
+      totalSold: 0,
+      isAvailable: qty > 0
+    };
+
+    if (isDbConnected) {
+      const created = await MenuItem.create(itemPayload);
+      return res.status(201).json({ success: true, item: created, message: `${created.name} added to inventory.` });
+    }
+
+    inMemoryMenuItems.push(itemPayload);
+    return res.status(201).json({ success: true, item: itemPayload, message: `${itemPayload.name} added to inventory.` });
+  } catch (err) {
+    console.error('[Create Menu Item Error]:', err);
+    return res.status(500).json({ success: false, message: 'Failed to add menu item.' });
+  }
+});
+
+// Admin: Update stock quantity, unit, threshold, or availability
+app.patch('/api/menu/:id/stock', requireAdmin, async (req, res) => {
   try {
     const { id } = req.params;
-    let isAvailable = true;
+    const { stockQuantity, unit, lowStockThreshold, isAvailable, variants } = req.body;
 
     if (isDbConnected) {
       const item = await MenuItem.findOne({ id });
-      if (item) {
-        item.isAvailable = !item.isAvailable;
-        await item.save();
-        isAvailable = item.isAvailable;
+      if (!item) return res.status(404).json({ success: false, message: 'Menu item not found.' });
+
+      if (stockQuantity !== undefined) {
+        item.stockQuantity = Math.max(0, Number(stockQuantity) || 0);
+        if (item.stockQuantity === 0 && isAvailable === undefined) item.isAvailable = false;
+        if (item.stockQuantity > 0 && isAvailable === undefined) item.isAvailable = true;
       }
-    } else {
-      const item = inMemoryMenuItems.find(i => i.id === id);
-      if (item) {
-        item.isAvailable = !item.isAvailable;
-        isAvailable = item.isAvailable;
-      }
+      if (unit !== undefined && String(unit).trim()) item.unit = String(unit).trim();
+      if (lowStockThreshold !== undefined) item.lowStockThreshold = Math.max(0, Number(lowStockThreshold) || 0);
+      if (typeof isAvailable === 'boolean') item.isAvailable = isAvailable;
+      if (Array.isArray(variants)) item.variants = variants;
+
+      await item.save();
+      return res.json({ success: true, item, message: `Updated stock for ${item.name}.` });
     }
 
-    return res.json({ success: true, id, isAvailable });
+    const item = inMemoryMenuItems.find(i => i.id === id);
+    if (!item) return res.status(404).json({ success: false, message: 'Menu item not found.' });
+    if (stockQuantity !== undefined) {
+      item.stockQuantity = Math.max(0, Number(stockQuantity) || 0);
+      if (item.stockQuantity === 0 && isAvailable === undefined) item.isAvailable = false;
+      if (item.stockQuantity > 0 && isAvailable === undefined) item.isAvailable = true;
+    }
+    if (unit !== undefined && String(unit).trim()) item.unit = String(unit).trim();
+    if (lowStockThreshold !== undefined) item.lowStockThreshold = Math.max(0, Number(lowStockThreshold) || 0);
+    if (typeof isAvailable === 'boolean') item.isAvailable = isAvailable;
+    if (Array.isArray(variants)) item.variants = variants;
+
+    return res.json({ success: true, item, message: `Updated stock for ${item.name}.` });
+  } catch (err) {
+    console.error('[Update Stock Error]:', err);
+    return res.status(500).json({ success: false, message: 'Failed to update stock details.' });
+  }
+});
+
+app.patch('/api/menu/:id/toggle-stock', requireAdmin, async (req, res) => {
+  try {
+    const { id } = req.params;
+    let isAvailable = true;
+    let updatedItem = null;
+
+    if (isDbConnected) {
+      const item = await MenuItem.findOne({ id });
+      if (!item) return res.status(404).json({ success: false, message: 'Item not found.' });
+      item.isAvailable = !item.isAvailable;
+      if (item.isAvailable && (item.stockQuantity === undefined || item.stockQuantity <= 0)) {
+        item.stockQuantity = 25;
+      }
+      await item.save();
+      isAvailable = item.isAvailable;
+      updatedItem = item;
+    } else {
+      const item = inMemoryMenuItems.find(i => i.id === id);
+      if (!item) return res.status(404).json({ success: false, message: 'Item not found.' });
+      item.isAvailable = !item.isAvailable;
+      if (item.isAvailable && (item.stockQuantity === undefined || item.stockQuantity <= 0)) {
+        item.stockQuantity = 25;
+      }
+      isAvailable = item.isAvailable;
+      updatedItem = item;
+    }
+
+    return res.json({ success: true, id, isAvailable, item: updatedItem });
   } catch (err) {
     console.error('[Toggle Stock Error]:', err);
     return res.status(500).json({ success: false, message: 'Failed to update item availability' });
@@ -1166,52 +1511,294 @@ app.patch('/api/menu/:id/toggle-stock', async (req, res) => {
 });
 
 // =============================================================================
-// ORDERS APIS: CRUD, REAL STAGE UPDATES & CANCELLATIONS
+// ORDERS & SALES APIS: PERSISTENT ORDERS, ATOMIC STOCK DEDUCTION & CANCELLATION
 // =============================================================================
+function hasAdminCredentials(req) {
+  const pinHeader = req.headers['x-admin-pin'] || req.headers['admin-pin'];
+  if (pinHeader && String(pinHeader).trim() === ADMIN_ACCESS_PIN) return true;
+  const authHeader = req.headers.authorization || '';
+  const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+  const decoded = verifyAuthToken(token);
+  return Boolean(decoded && decoded.role === 'admin');
+}
+
+function parseItemNameAndVariant(rawName = '') {
+  const match = String(rawName).match(/^(.*?)\s*\(([^)]+)\)\s*$/);
+  if (match) {
+    return { baseName: match[1].trim(), variantLabel: match[2].trim() };
+  }
+  return { baseName: String(rawName).trim(), variantLabel: '' };
+}
+
 app.get('/api/orders', async (req, res) => {
   try {
     const { userIdentifier, role } = req.query;
+    const normUser = normalizeUserKey(userIdentifier);
+
+    if (role === 'admin') {
+      if (!hasAdminCredentials(req)) {
+        return res.status(403).json({
+          success: false,
+          code: 'ADMIN_AUTH_REQUIRED',
+          message: 'Admin authorization required to view all store orders.'
+        });
+      }
+      if (isDbConnected) {
+        const orders = await Order.find({}).sort({ createdAt: -1 });
+        return res.json({ success: true, orders });
+      }
+      return res.json({ success: true, orders: inMemoryOrders });
+    }
+
+    if (!normUser) {
+      return res.json({ success: true, orders: [] });
+    }
 
     if (isDbConnected) {
-      const query = (role === 'admin' || !userIdentifier) ? {} : { userIdentifier };
-      const orders = await Order.find(query).sort({ createdAt: -1 });
+      const orders = await Order.find({ userIdentifier: normUser }).sort({ createdAt: -1 });
       return res.json({ success: true, orders });
     }
 
-    let result = inMemoryOrders;
-    if (role !== 'admin' && userIdentifier) {
-      result = inMemoryOrders.filter(o => o.userIdentifier === userIdentifier);
-    }
+    const result = inMemoryOrders.filter(o => normalizeUserKey(o.userIdentifier) === normUser);
     return res.json({ success: true, orders: result });
   } catch (err) {
     console.error('[Orders API Error]:', err);
-    return res.json({ success: true, orders: inMemoryOrders });
+    return res.status(500).json({ success: false, message: 'Failed to load orders.' });
+  }
+});
+
+// Admin: Sales & Stock Overview Analytics
+app.get('/api/admin/sales', requireAdmin, async (req, res) => {
+  try {
+    const orders = isDbConnected
+      ? await Order.find({}).sort({ createdAt: -1 })
+      : inMemoryOrders;
+    const menuItems = isDbConnected
+      ? await MenuItem.find({}).sort({ id: 1 })
+      : inMemoryMenuItems;
+
+    const nonCancelled = orders.filter(o => o.statusIndex !== -1);
+    const totalRevenue = nonCancelled.reduce((sum, o) => sum + (Number(o.grandTotal ?? o.total) || 0), 0);
+    const activeOrders = orders.filter(o => o.statusIndex >= 0 && o.statusIndex < 4).length;
+    const deliveredOrders = orders.filter(o => o.statusIndex === 4).length;
+    const cancelledOrders = orders.filter(o => o.statusIndex === -1).length;
+    const totalUnitsSold = nonCancelled.reduce(
+      (sum, o) => sum + (Array.isArray(o.itemsList) ? o.itemsList.reduce((s, it) => s + (Number(it.qty) || 0), 0) : 0),
+      0
+    );
+    const lowStockItems = menuItems.filter(m => !m.isAvailable || (m.stockQuantity ?? 0) <= (m.lowStockThreshold ?? 15));
+
+    return res.json({
+      success: true,
+      orders,
+      summary: {
+        totalRevenue,
+        totalOrders: orders.length,
+        activeOrders,
+        deliveredOrders,
+        cancelledOrders,
+        totalUnitsSold,
+        lowStockCount: lowStockItems.length
+      }
+    });
+  } catch (err) {
+    console.error('[Admin Sales Error]:', err);
+    return res.status(500).json({ success: false, message: 'Failed to load sales report.' });
   }
 });
 
 app.post('/api/orders', async (req, res) => {
   try {
-    const orderData = req.body;
-    const orderId = orderData.id || `SS-${Math.floor(1000 + Math.random() * 9000)}`;
+    const orderData = req.body || {};
+    const orderId = orderData.id || `SS-${Math.floor(100000 + Math.random() * 900000)}`;
+    const normalizedOrderUser = normalizeUserKey(orderData.userIdentifier) || '8763332962';
+    const rawItemsList = Array.isArray(orderData.itemsList) ? orderData.itemsList : [];
+
+    // 1. Resolve & Validate Stock Availability for all requested items
+    const resolvedItems = [];
+    const catalog = isDbConnected ? await MenuItem.find({}) : inMemoryMenuItems;
+
+    for (const rawItem of rawItemsList) {
+      const qty = Math.max(1, parseInt(rawItem.qty, 10) || 1);
+      const { baseName, variantLabel } = parseItemNameAndVariant(rawItem.name);
+      const variant = rawItem.variant || variantLabel || '';
+      const matched = catalog.find(m =>
+        (rawItem.productId && m.id === rawItem.productId) ||
+        (rawItem.id && m.id === rawItem.id) ||
+        m.name.toLowerCase() === baseName.toLowerCase()
+      );
+
+      const unitPrice = Number(rawItem.unitPrice ?? rawItem.price) || 0;
+      const lineTotal = unitPrice * qty;
+      const unit = rawItem.unit || (variant ? inferUnitFromLabel(variant) : matched?.unit) || 'pcs';
+
+      if (matched) {
+        const availableQty = Number(matched.stockQuantity ?? 0);
+        if (matched.isAvailable === false || availableQty <= 0) {
+          return res.status(400).json({
+            success: false,
+            code: 'OUT_OF_STOCK',
+            message: `${matched.name} is currently out of stock.`
+          });
+        }
+        if (availableQty < qty) {
+          return res.status(400).json({
+            success: false,
+            code: 'INSUFFICIENT_STOCK',
+            message: `Insufficient stock for ${matched.name}: only ${availableQty} ${matched.unit || 'pcs'} available, you requested ${qty}.`
+          });
+        }
+      }
+
+      resolvedItems.push({
+        productId: matched ? matched.id : (rawItem.productId || rawItem.id || ''),
+        name: rawItem.name || matched?.name || 'Sweet Item',
+        variant,
+        unit,
+        qty,
+        unitPrice,
+        price: unitPrice,
+        lineTotal,
+        img: rawItem.img || matched?.img || ''
+      });
+    }
+
+    // 2. Atomically Decrement Stock in MongoDB (or Memory Store) with Rollback Safety
+    const decremented = [];
+    if (isDbConnected) {
+      for (const item of resolvedItems) {
+        if (!item.productId) continue;
+        const updated = await MenuItem.findOneAndUpdate(
+          { id: item.productId, isAvailable: true, stockQuantity: { $gte: item.qty } },
+          { $inc: { stockQuantity: -item.qty, totalSold: item.qty } },
+          { new: true }
+        );
+
+        if (!updated) {
+          // Rollback any already-decremented items in this order
+          for (const prev of decremented) {
+            await MenuItem.findOneAndUpdate(
+              { id: prev.productId },
+              { $inc: { stockQuantity: prev.qty, totalSold: -prev.qty }, $set: { isAvailable: true } }
+            );
+          }
+          return res.status(400).json({
+            success: false,
+            code: 'INSUFFICIENT_STOCK',
+            message: `Insufficient stock for ${item.name}. Please adjust quantity and try again.`
+          });
+        }
+
+        // Also update variant stock & out-of-stock flag if stock hits 0
+        let needsSave = false;
+        if (updated.stockQuantity <= 0) {
+          updated.isAvailable = false;
+          needsSave = true;
+        }
+        if (item.variant && Array.isArray(updated.variants)) {
+          const v = updated.variants.find(vr => vr.label === item.variant);
+          if (v) {
+            v.stockQuantity = Math.max(0, (v.stockQuantity ?? 40) - item.qty);
+            needsSave = true;
+          }
+        }
+        if (needsSave) await updated.save();
+
+        decremented.push(item);
+      }
+    } else {
+      for (const item of resolvedItems) {
+        if (!item.productId) continue;
+        const memItem = inMemoryMenuItems.find(m => m.id === item.productId);
+        if (!memItem || !memItem.isAvailable || (memItem.stockQuantity ?? 0) < item.qty) {
+          for (const prev of decremented) {
+            const mPrev = inMemoryMenuItems.find(m => m.id === prev.productId);
+            if (mPrev) {
+              mPrev.stockQuantity += prev.qty;
+              mPrev.totalSold = Math.max(0, (mPrev.totalSold || 0) - prev.qty);
+              mPrev.isAvailable = true;
+            }
+          }
+          return res.status(400).json({
+            success: false,
+            code: 'INSUFFICIENT_STOCK',
+            message: `Insufficient stock for ${item.name}.`
+          });
+        }
+        memItem.stockQuantity = Math.max(0, (memItem.stockQuantity ?? 0) - item.qty);
+        memItem.totalSold = (memItem.totalSold || 0) + item.qty;
+        if (memItem.stockQuantity <= 0) memItem.isAvailable = false;
+        if (item.variant && Array.isArray(memItem.variants)) {
+          const v = memItem.variants.find(vr => vr.label === item.variant);
+          if (v) v.stockQuantity = Math.max(0, (v.stockQuantity ?? 40) - item.qty);
+        }
+        decremented.push(item);
+      }
+    }
+
+    // 3. Build Complete Order Document (Customer, Delivery, Payment, Pricing)
+    const userDoc = isDbConnected
+      ? await User.findOne({ identifier: normalizedOrderUser })
+      : inMemoryUsers.get(normalizedOrderUser);
+
+    const subtotal = Number(orderData.subtotal ?? orderData.itemTotal) ||
+      resolvedItems.reduce((sum, it) => sum + it.lineTotal, 0);
+    const deliveryFee = Number(orderData.deliveryFee ?? 35);
+    const platformFee = Number(orderData.platformFee ?? 5);
+    const discount = Number(orderData.discount ?? 0);
+    const tip = Number(orderData.tip ?? 0);
+    const grandTotal = Number(orderData.grandTotal ?? orderData.total) ||
+      Math.max(0, subtotal + deliveryFee + platformFee + tip - discount);
+
+    const payMethod = orderData.paymentDetails?.paymentMethod || orderData.paymentMethod || 'COD';
+    const walletUsed = Number(orderData.paymentDetails?.walletAmountUsed ?? orderData.sahooMoneyUsed ?? 0);
+    const defaultPayStatus = (payMethod === 'COD' && grandTotal > 0) ? 'Pending' : 'Paid';
+    const payStatus = orderData.paymentDetails?.paymentStatus || defaultPayStatus;
+    const txRef = orderData.paymentDetails?.transactionRef || orderData.transactionRef || '';
+
+    const recipientName = orderData.deliveryDetails?.recipientName || orderData.customerName || userDoc?.name || 'Customer';
+    const contactPhone = orderData.deliveryDetails?.contactPhone || orderData.customerPhone || userDoc?.phone || '8763332962';
+    const fullAddress = orderData.deliveryDetails?.address || orderData.address || 'Nagapur, Near Punjab National Bank, Gop, Puri';
 
     const newOrder = {
       id: orderId,
-      userIdentifier: orderData.userIdentifier || '8763332962',
-      customerName: orderData.customerName || 'Customer',
-      customerPhone: orderData.customerPhone || '8763332962',
+      userId: userDoc?._id || undefined,
+      userIdentifier: normalizedOrderUser,
+      customerName: recipientName,
+      customerPhone: contactPhone,
+      customerEmail: orderData.customerEmail || userDoc?.email || (normalizedOrderUser.includes('@') ? normalizedOrderUser : ''),
       date: new Date().toLocaleDateString([], { month: 'short', day: 'numeric', year: 'numeric', hour: '2-digit', minute: '2-digit' }),
-      items: orderData.items || 'Sahoo Sweets Assorted Pack',
-      itemsList: orderData.itemsList || [],
-      itemTotal: orderData.itemTotal || orderData.total || 0,
-      deliveryFee: orderData.deliveryFee ?? 35,
-      discount: orderData.discount ?? 0,
-      tip: orderData.tip ?? 0,
-      total: orderData.total,
+      items: orderData.items || resolvedItems.map(i => `${i.name} (x${i.qty})`).join(', ') || 'Sahoo Sweets Assorted Pack',
+      itemsList: resolvedItems,
+      subtotal,
+      itemTotal: subtotal,
+      deliveryFee,
+      platformFee,
+      discount,
+      tip,
+      grandTotal,
+      total: grandTotal,
       status: 'Order Confirmed',
       statusIndex: 0,
       steps: ["Order Confirmed", "Placed", "Shipped/Preparing", "Out for Delivery", "Delivered"],
-      payment: orderData.payment || 'Cash on Delivery',
-      address: orderData.address || 'Nagapur, Near Punjab National Bank, Gop, Puri',
+      payment: orderData.payment || (payMethod === 'COD' ? 'Cash on Delivery (COD)' : payMethod),
+      paymentMethod: payMethod,
+      paymentDetails: {
+        paymentMethod: payMethod,
+        paymentStatus: payStatus,
+        transactionRef: txRef,
+        amount: grandTotal,
+        walletAmountUsed: walletUsed
+      },
+      address: fullAddress,
+      deliveryDetails: {
+        recipientName,
+        contactPhone,
+        address: fullAddress,
+        landmark: orderData.deliveryDetails?.landmark || orderData.landmark || '',
+        deliveryInstructions: orderData.deliveryDetails?.deliveryInstructions || orderData.deliveryInstructions || '',
+        deliveryStatus: 'Order Confirmed'
+      },
       deliveryInstructions: orderData.deliveryInstructions || '',
       cookingInstruction: orderData.cookingInstruction || '',
       estimatedMinutes: 24,
@@ -1225,51 +1812,58 @@ app.post('/api/orders', async (req, res) => {
       }
     };
 
-    // Calculate Reward Points Earned (10% of total)
-    const earnedPoints = Math.round(Number(newOrder.total) * 0.1);
+    const earnedPoints = Math.max(1, Math.round(grandTotal * 0.1));
 
     if (isDbConnected) {
-      await Order.create(newOrder);
+      const createdOrder = await Order.create(newOrder);
 
-      // Update User Wallet & Reward History if user exists
-      const user = await User.findOne({ identifier: newOrder.userIdentifier });
-      if (user) {
-        if (newOrder.payment === 'Sahoo Money Wallet') {
-          user.walletBalance = Math.max(0, user.walletBalance - newOrder.total);
-          user.walletHistory.unshift({
+      if (userDoc) {
+        const walletDebit = walletUsed > 0 ? walletUsed : (payMethod === 'WALLET' || newOrder.payment === 'Sahoo Money Wallet' ? grandTotal : 0);
+        if (walletDebit > 0) {
+          userDoc.walletBalance = Math.max(0, (userDoc.walletBalance || 0) - walletDebit);
+          userDoc.walletHistory.unshift({
             id: Date.now(),
             type: 'debit',
             title: `Paid for Order #${newOrder.id}`,
-            amount: newOrder.total,
+            amount: walletDebit,
             date: newOrder.date
           });
         }
-        user.rewardPoints = (user.rewardPoints || 0) + earnedPoints;
-        user.rewardsHistory.unshift({
+        userDoc.rewardPoints = (userDoc.rewardPoints || 0) + earnedPoints;
+        userDoc.rewardsHistory.unshift({
           id: Date.now() + 1,
           type: 'earned',
           title: `Order #${newOrder.id} Purchase Points`,
           points: earnedPoints,
           date: newOrder.date
         });
-        await user.save();
+        await userDoc.save();
       }
+
+      const updatedMenu = await MenuItem.find({}).sort({ id: 1 });
+      return res.status(201).json({
+        success: true,
+        message: 'Order placed & stock updated in MongoDB!',
+        order: createdOrder,
+        earnedPoints,
+        updatedMenu
+      });
     } else {
       inMemoryOrders.unshift(newOrder);
-      const user = inMemoryUsers.get(newOrder.userIdentifier);
-      if (user) {
-        if (newOrder.payment === 'Sahoo Money Wallet') {
-          user.walletBalance = Math.max(0, user.walletBalance - newOrder.total);
-          user.walletHistory.unshift({
+      if (userDoc) {
+        const walletDebit = walletUsed > 0 ? walletUsed : (payMethod === 'WALLET' || newOrder.payment === 'Sahoo Money Wallet' ? grandTotal : 0);
+        if (walletDebit > 0) {
+          userDoc.walletBalance = Math.max(0, (userDoc.walletBalance || 0) - walletDebit);
+          userDoc.walletHistory.unshift({
             id: Date.now(),
             type: 'debit',
             title: `Paid for Order #${newOrder.id}`,
-            amount: newOrder.total,
+            amount: walletDebit,
             date: newOrder.date
           });
         }
-        user.rewardPoints = (user.rewardPoints || 0) + earnedPoints;
-        user.rewardsHistory.unshift({
+        userDoc.rewardPoints = (userDoc.rewardPoints || 0) + earnedPoints;
+        userDoc.rewardsHistory.unshift({
           id: Date.now() + 1,
           type: 'earned',
           title: `Order #${newOrder.id} Purchase Points`,
@@ -1277,21 +1871,21 @@ app.post('/api/orders', async (req, res) => {
           date: newOrder.date
         });
       }
+      return res.status(201).json({
+        success: true,
+        message: 'Order created successfully!',
+        order: newOrder,
+        earnedPoints,
+        updatedMenu: inMemoryMenuItems
+      });
     }
-
-    return res.status(201).json({
-      success: true,
-      message: 'Order created successfully!',
-      order: newOrder,
-      earnedPoints
-    });
   } catch (err) {
     console.error('[Create Order Error]:', err);
     return res.status(500).json({ success: false, message: 'Failed to place order' });
   }
 });
 
-app.patch('/api/orders/:id/status', async (req, res) => {
+app.patch('/api/orders/:id/status', requireAdmin, async (req, res) => {
   try {
     const { id } = req.params;
     const { statusIndex, status } = req.body;
@@ -1302,9 +1896,10 @@ app.patch('/api/orders/:id/status', async (req, res) => {
     if (isDbConnected) {
       const order = await Order.findOneAndUpdate(
         { id },
-        { statusIndex, status: newStatus },
+        { statusIndex, status: newStatus, 'deliveryDetails.deliveryStatus': newStatus },
         { new: true }
       );
+      if (!order) return res.status(404).json({ success: false, message: 'Order not found' });
       return res.json({ success: true, order });
     }
 
@@ -1312,6 +1907,7 @@ app.patch('/api/orders/:id/status', async (req, res) => {
     if (order) {
       order.statusIndex = statusIndex;
       order.status = newStatus;
+      if (order.deliveryDetails) order.deliveryDetails.deliveryStatus = newStatus;
       return res.json({ success: true, order });
     }
 
@@ -1330,13 +1926,27 @@ app.post('/api/orders/:id/cancel', async (req, res) => {
     if (isDbConnected) {
       const order = await Order.findOne({ id });
       if (!order) return res.status(404).json({ success: false, message: 'Order not found' });
+      const wasAlreadyCancelled = order.statusIndex === -1;
 
       order.status = 'Cancelled';
       order.statusIndex = -1;
+      if (order.deliveryDetails) order.deliveryDetails.deliveryStatus = 'Cancelled';
       await order.save();
 
+      // Restore deducted stock when cancelling active order
+      if (!wasAlreadyCancelled && Array.isArray(order.itemsList)) {
+        for (const it of order.itemsList) {
+          if (it.productId && it.qty > 0) {
+            await MenuItem.findOneAndUpdate(
+              { id: it.productId },
+              { $inc: { stockQuantity: it.qty, totalSold: -it.qty }, $set: { isAvailable: true } }
+            );
+          }
+        }
+      }
+
       // Add to user refunds
-      const user = await User.findOne({ identifier: order.userIdentifier });
+      const user = await User.findOne({ identifier: normalizeUserKey(order.userIdentifier) });
       if (user) {
         user.refunds.unshift({
           orderId: order.id,
@@ -1348,16 +1958,31 @@ app.post('/api/orders/:id/cancel', async (req, res) => {
         await user.save();
       }
 
-      return res.json({ success: true, message: 'Order cancelled successfully', order });
+      return res.json({ success: true, message: 'Order cancelled and stock restored successfully', order });
     }
 
     const order = inMemoryOrders.find(o => o.id === id);
     if (!order) return res.status(404).json({ success: false, message: 'Order not found' });
+    const wasAlreadyCancelled = order.statusIndex === -1;
 
     order.status = 'Cancelled';
     order.statusIndex = -1;
+    if (order.deliveryDetails) order.deliveryDetails.deliveryStatus = 'Cancelled';
 
-    const user = inMemoryUsers.get(order.userIdentifier);
+    if (!wasAlreadyCancelled && Array.isArray(order.itemsList)) {
+      for (const it of order.itemsList) {
+        if (it.productId && it.qty > 0) {
+          const m = inMemoryMenuItems.find(x => x.id === it.productId);
+          if (m) {
+            m.stockQuantity = (m.stockQuantity || 0) + it.qty;
+            m.totalSold = Math.max(0, (m.totalSold || 0) - it.qty);
+            m.isAvailable = true;
+          }
+        }
+      }
+    }
+
+    const user = inMemoryUsers.get(normalizeUserKey(order.userIdentifier));
     if (user) {
       user.refunds.unshift({
         orderId: order.id,
@@ -1407,22 +2032,23 @@ app.get('/api/users/profile', async (req, res) => {
     const { identifier } = req.query;
     if (!identifier) return res.status(400).json({ success: false, message: 'Identifier required' });
 
-    const norm = identifier.trim().toLowerCase();
+    const norm = normalizeUserKey(identifier);
     let user = null;
 
     if (isDbConnected) {
-      user = await User.findOne({ identifier: norm });
+      user = await User.findOne({ identifier: norm }).select('-password');
       if (!user) {
-        user = await User.create({
+        const created = await User.create({
           identifier: norm,
           name: norm.includes('@') ? norm.split('@')[0] : 'Sahoo Customer',
           phone: norm.includes('@') ? '' : norm,
           email: norm.includes('@') ? norm : ''
         });
+        user = await User.findById(created._id).select('-password');
       }
     } else {
-      user = inMemoryUsers.get(norm);
-      if (!user) {
+      const memUser = inMemoryUsers.get(norm);
+      if (!memUser) {
         user = {
           identifier: norm,
           name: 'Sahoo Customer',
@@ -1437,6 +2063,9 @@ app.get('/api/users/profile', async (req, res) => {
           refunds: []
         };
         inMemoryUsers.set(norm, user);
+      } else {
+        const { password, ...safe } = memUser;
+        user = safe;
       }
     }
 
@@ -1452,7 +2081,7 @@ app.put('/api/users/profile', async (req, res) => {
     const { identifier, name, phone, email, addresses } = req.body;
     if (!identifier) return res.status(400).json({ success: false, message: 'Identifier required' });
 
-    const norm = identifier.trim().toLowerCase();
+    const norm = normalizeUserKey(identifier);
 
     if (isDbConnected) {
       const user = await User.findOne({ identifier: norm });
@@ -1463,7 +2092,8 @@ app.put('/api/users/profile', async (req, res) => {
       if (email) user.email = email;
       if (addresses) user.addresses = addresses;
       await user.save();
-      return res.json({ success: true, profile: user });
+      const safeUser = await User.findById(user._id).select('-password');
+      return res.json({ success: true, profile: safeUser });
     }
 
     const user = inMemoryUsers.get(norm);
@@ -1474,7 +2104,8 @@ app.put('/api/users/profile', async (req, res) => {
     if (email) user.email = email;
     if (addresses) user.addresses = addresses;
 
-    return res.json({ success: true, profile: user });
+    const { password, ...safe } = user;
+    return res.json({ success: true, profile: safe });
   } catch (err) {
     console.error('[Update Profile Error]:', err);
     return res.status(500).json({ success: false, message: 'Failed to update profile' });
@@ -1489,7 +2120,7 @@ app.post('/api/wallet/convert-rewards', async (req, res) => {
       return res.status(400).json({ success: false, message: 'Valid identifier and points required' });
     }
 
-    const norm = identifier.trim().toLowerCase();
+    const norm = normalizeUserKey(identifier);
     const dateStr = new Date().toLocaleDateString([], { month: 'short', day: 'numeric', year: 'numeric' });
 
     if (isDbConnected) {
@@ -1566,7 +2197,7 @@ app.post('/api/wallet/recharge', async (req, res) => {
       return res.status(400).json({ success: false, message: 'Valid identifier and amount required' });
     }
 
-    const norm = identifier.trim().toLowerCase();
+    const norm = normalizeUserKey(identifier);
     const dateStr = new Date().toLocaleDateString([], { month: 'short', day: 'numeric', year: 'numeric' });
 
     if (isDbConnected) {
@@ -1609,10 +2240,28 @@ app.post('/api/wallet/recharge', async (req, res) => {
 // HEALTH CHECK ENDPOINTS (Render Web Service Monitoring & Health Probes)
 // =============================================================================
 const healthHandler = (req, res) => {
+  const emailOtpConfigured = Boolean(
+    (process.env.SMTP_USER || process.env.EMAIL_USER) &&
+    (process.env.SMTP_PASS || process.env.EMAIL_PASS)
+  );
+  const smsProvider = (process.env.TWILIO_SID && process.env.TWILIO_AUTH_TOKEN && process.env.TWILIO_PHONE)
+    ? 'twilio'
+    : (process.env.FAST2SMS_API_KEY || process.env.SMS_API_KEY)
+      ? 'fast2sms'
+      : process.env.MSG91_AUTH_KEY
+        ? 'msg91'
+        : null;
+
   res.status(200).json({
     status: 'online',
     appName: 'Sahoo Sweets Backend API',
     database: isDbConnected ? 'MongoDB (Connected)' : 'In-Memory DB (Active)',
+    databaseName: process.env.MONGODB_DB_NAME || 'sahoosweets',
+    otpGateways: {
+      emailConfigured: emailOtpConfigured,
+      smsConfigured: Boolean(smsProvider),
+      smsProvider: smsProvider || 'none'
+    },
     timestamp: new Date().toISOString()
   });
 };
@@ -1623,13 +2272,16 @@ app.get('/', (req, res) => {
   res.status(200).json({
     status: 'online',
     appName: 'Sahoo Sweets API Server',
+    database: isDbConnected ? 'MongoDB (Connected)' : 'In-Memory DB (Active)',
     message: 'Backend server is running smoothly on Render.',
     endpoints: {
       health: '/api/health',
       menu: '/api/menu',
       sendOtp: '/api/auth/send-otp',
       verifyOtp: '/api/auth/verify-otp',
-      register: '/api/auth/register'
+      register: '/api/auth/register',
+      orders: '/api/orders',
+      adminSales: '/api/admin/sales'
     }
   });
 });
