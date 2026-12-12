@@ -190,7 +190,7 @@ export const sendOtpApi = async (identifier, type = 'Login', role = 'customer', 
  */
 export const registerAccountApi = async (data = {}) => {
   const { name = '', email = '', phone = '', identifier = '', password = '', role = 'customer', adminPin = '' } = data;
-  const rawTarget = (email || identifier || phone || '').trim();
+  const rawTarget = (identifier || email || phone || '').trim();
   const cleanId = normalizeIdentifier(rawTarget);
 
   try {

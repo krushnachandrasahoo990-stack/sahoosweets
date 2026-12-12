@@ -216,6 +216,9 @@ export default function Dashboard({ userRole = 'customer', onLogout, onSwitchRol
             phone: profile.phone || prev?.phone,
             email: profile.email || prev?.email
           }));
+          if (profile.name) setEditName(profile.name);
+          if (profile.phone) setEditPhone(profile.phone);
+          if (profile.email) setEditEmail(profile.email);
         }
         if (Array.isArray(profile.addresses) && profile.addresses.length > 0) {
           setAddressList(profile.addresses);
@@ -246,9 +249,7 @@ export default function Dashboard({ userRole = 'customer', onLogout, onSwitchRol
     getSweetsMenu().then((items: any) => {
       if (Array.isArray(items) && items.length > 0) {
         const outOfStockIds = items.filter((it: any) => it.isAvailable === false).map((it: any) => it.id);
-        if (outOfStockIds.length > 0) {
-          setOutOfStockItems(outOfStockIds);
-        }
+        setOutOfStockItems(outOfStockIds);
       }
     }).catch(() => {});
   }, [userRole]);

@@ -47,6 +47,8 @@ export default function App() {
       localStorage.removeItem('isAuthenticated');
       localStorage.removeItem('userRole');
       localStorage.removeItem('userPhone');
+      localStorage.removeItem('authToken');
+      localStorage.removeItem('sahooUserProfile');
     } catch {}
     setIsAuthenticated(false);
     setUserRole('customer');

@@ -3,7 +3,7 @@ import {
   ArrowLeft, User, ShieldCheck, Lock, Eye, EyeOff, 
   AlertCircle, Smartphone, Mail, Sparkles, KeyRound, Loader2, CheckCircle2, RotateCcw 
 } from 'lucide-react';
-import { sendOtpApi, verifyOtpApi, registerAccountApi } from '../services/api';
+import { sendOtpApi, verifyOtpApi, registerAccountApi, checkHealthApi } from '../services/api';
 
 interface LoginProps {
   onLoginSuccess: (role: 'customer' | 'admin') => void;
@@ -30,6 +30,7 @@ export default function Login({ onLoginSuccess }: LoginProps) {
   const [confirmPassword, setConfirmPassword] = useState('');
   const [showConfirmPassword, setShowConfirmPassword] = useState(false);
   const [signupAdminPin, setSignupAdminPin] = useState('9900');
+  const [signupOtpChannel, setSignupOtpChannel] = useState<'email' | 'phone'>('email');
   const [termsAccepted, setTermsAccepted] = useState(false);
 
   // Loading & error states
@@ -39,6 +40,7 @@ export default function Login({ onLoginSuccess }: LoginProps) {
   const [canSwitchSignupToEmail, setCanSwitchSignupToEmail] = useState(false);
   const [isOfflineMode, setIsOfflineMode] = useState(false);
   const [isSendingOtp, setIsSendingOtp] = useState(false);
+  const [gatewayStatus, setGatewayStatus] = useState<{ emailConfigured?: boolean; smsConfigured?: boolean } | null>(null);
 
   // OTP states (6-Digit OTP)
   const [step, setStep] = useState<'auth' | 'otp'>('auth');
@@ -49,6 +51,17 @@ export default function Login({ onLoginSuccess }: LoginProps) {
   const [verifyError, setVerifyError] = useState('');
   const [deliveryTarget, setDeliveryTarget] = useState('');
   const [deliveryType, setDeliveryType] = useState<'email' | 'phone'>('phone');
+
+  // Check backend OTP gateway readiness cleanly on mount
+  useEffect(() => {
+    let mounted = true;
+    checkHealthApi().then((data: any) => {
+      if (mounted && data?.otpGateways) {
+        setGatewayStatus(data.otpGateways);
+      }
+    }).catch(() => {});
+    return () => { mounted = false; };
+  }, []);
 
   // Countdown timer for 60s resend cooldown
   useEffect(() => {
@@ -179,7 +192,9 @@ export default function Login({ onLoginSuccess }: LoginProps) {
       return;
     }
 
-    const primaryTarget = signupEmail.trim() || signupPhone.trim();
+    const primaryTarget = (hasEmail && hasPhone)
+      ? (signupOtpChannel === 'phone' ? signupPhone.trim() : signupEmail.trim())
+      : (signupEmail.trim() || signupPhone.trim());
     const parsed = parseIdentifier(primaryTarget);
     if (!parsed) {
       setSignupError('Invalid contact. Please enter a valid Email Address or Indian Phone.');
@@ -234,9 +249,13 @@ export default function Login({ onLoginSuccess }: LoginProps) {
     overrideTarget?: string,
     overridePin?: string
   ) => {
-    const activeRole = overrideRole || loginRole;
-    const pin = overridePin || adminPin;
-    const target = overrideTarget || loginId.trim() || signupEmail.trim() || signupPhone.trim();
+    const activeRole = overrideRole || (type === 'Registration' ? signupRole : loginRole);
+    const pin = overridePin || (type === 'Registration' ? signupAdminPin : adminPin);
+    const activeDeliveryTarget = step === 'otp' && deliveryTarget ? deliveryTarget : '';
+    const signupTarget = signupOtpChannel === 'phone'
+      ? (signupPhone.trim() || signupEmail.trim())
+      : (signupEmail.trim() || signupPhone.trim());
+    const target = overrideTarget || activeDeliveryTarget || (type === 'Registration' ? signupTarget : loginId.trim());
 
     const parsed = parseIdentifier(target);
     if (!parsed) {
@@ -249,7 +268,15 @@ export default function Login({ onLoginSuccess }: LoginProps) {
     setCanSwitchToEmail(false);
 
     try {
-      const res = await sendOtpApi(parsed.normalized, type, activeRole, pin);
+      const extra = type === 'Registration'
+        ? {
+            name: signupName.trim(),
+            email: signupEmail.trim(),
+            phone: signupPhone.trim(),
+            password: signupPassword
+          }
+        : {};
+      const res = await sendOtpApi(parsed.normalized, type, activeRole, pin, extra);
 
       if (!res.success) {
         setLoginError(res.message || 'Failed to dispatch OTP. Please check your details.');
@@ -541,29 +568,29 @@ export default function Login({ onLoginSuccess }: LoginProps) {
         <div className="mb-3 bg-white/95 backdrop-blur-md rounded-2xl p-2.5 border border-amber-300 shadow-xl flex items-center justify-between text-xs font-black">
           <span className="text-[11px] text-gray-700 flex items-center space-x-1">
             <Sparkles className="w-3.5 h-3.5 text-amber-500" />
-            <span>Quick Fill:</span>
+            <span>Quick Select:</span>
           </span>
           <div className="flex space-x-1.5">
             <button
               type="button"
               onClick={() => {
                 setLoginRole('customer');
-                setLoginId('noreply@sahoosweets.in');
                 setLoginError('');
                 setCanSwitchToEmail(false);
+                setTimeout(() => document.getElementById('login-identifier-input')?.focus(), 50);
               }}
               className="px-2.5 py-1 bg-amber-100 hover:bg-amber-200 text-amber-900 rounded-lg text-[10px] font-black transition cursor-pointer"
             >
-              🛍️ Email OTP
+              🛍️ Customer OTP
             </button>
             <button
               type="button"
               onClick={() => {
                 setLoginRole('admin');
-                setLoginId('noreply@sahoosweets.in');
                 setAdminPin('9900');
                 setLoginError('');
                 setCanSwitchToEmail(false);
+                setTimeout(() => document.getElementById('login-identifier-input')?.focus(), 50);
               }}
               className="px-2.5 py-1 bg-black hover:bg-gray-800 text-amber-400 rounded-lg text-[10px] font-black transition cursor-pointer"
             >
@@ -649,11 +676,33 @@ export default function Login({ onLoginSuccess }: LoginProps) {
                       if (canSwitchToEmail) setCanSwitchToEmail(false);
                     }}
                     required 
-                    placeholder="Enter email (e.g. user@gmail.com) or phone" 
+                    placeholder="Enter your email (e.g. you@gmail.com) or phone" 
                     className="w-full pl-10 pr-4 py-2.5 border rounded-xl text-xs font-black text-black placeholder-gray-500 focus:bg-white focus:outline-none focus:ring-2 focus:ring-amber-400"
                     style={{ backgroundColor: '#f2c98320', borderColor: '#BBAB47' }}
                   />
                 </div>
+
+                {/* Live Destination Confirmation */}
+                {(detectedInputType === 'email' || detectedInputType === 'phone-valid') && !loginError && (
+                  <p className="mt-1.5 text-[11px] font-bold text-amber-900 flex items-center space-x-1">
+                    {detectedInputType === 'email' ? (
+                      <>
+                        <Mail className="w-3.5 h-3.5 text-blue-600 shrink-0" />
+                        <span>OTP will be sent to your email: <strong className="text-black">{loginId.trim().toLowerCase()}</strong></span>
+                      </>
+                    ) : (
+                      <>
+                        <Smartphone className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                        <span>
+                          OTP will be sent to mobile: <strong className="text-black">{parseIdentifier(loginId)?.display}</strong>
+                          {gatewayStatus && gatewayStatus.smsConfigured === false && (
+                            <span className="text-rose-700 font-bold"> (SMS gateway not set — Email recommended)</span>
+                          )}
+                        </span>
+                      </>
+                    )}
+                  </p>
+                )}
 
                 {/* Explicit Error Feedback & Switch to Email OTP Action */}
                 {loginError && (
@@ -676,14 +725,15 @@ export default function Login({ onLoginSuccess }: LoginProps) {
                         <button
                           type="button"
                           onClick={() => {
-                            setLoginId('noreply@sahoosweets.in');
+                            setLoginId('');
                             setLoginError('');
                             setCanSwitchToEmail(false);
+                            setTimeout(() => document.getElementById('login-identifier-input')?.focus(), 50);
                           }}
                           className="w-full py-2 px-3 bg-black hover:bg-gray-800 text-amber-400 font-black rounded-lg text-xs flex items-center justify-center space-x-1.5 transition cursor-pointer shadow-sm"
                         >
                           <Mail className="w-3.5 h-3.5" />
-                          <span>Switch to Email OTP ("Sahoo Sweets") ➔</span>
+                          <span>Enter Your Email for OTP ("Sahoo Sweets") ➔</span>
                         </button>
                       )}
                     </div>
@@ -727,15 +777,14 @@ export default function Login({ onLoginSuccess }: LoginProps) {
               )}
 
               <div>
-                <label className="block text-xs font-black text-gray-800 uppercase mb-1">Password</label>
+                <label className="block text-xs font-black text-gray-800 uppercase mb-1">Password <span className="text-[10px] font-bold text-gray-500 lowercase">(optional for OTP login)</span></label>
                 <div className="relative flex items-center">
                   <span className="absolute inset-y-0 left-0 flex items-center pl-3.5 text-gray-500"><Lock className="w-4 h-4" /></span>
                   <input 
                     type={showPassword ? 'text' : 'password'} 
                     value={loginPassword}
                     onChange={(e) => setLoginPassword(e.target.value)}
-                    required 
-                    placeholder="••••••••" 
+                    placeholder="Optional password" 
                     className="w-full pl-10 pr-11 py-2.5 border rounded-xl text-xs font-black text-black placeholder-gray-500 focus:bg-white focus:outline-none"
                     style={{ backgroundColor: '#f2c98320', borderColor: '#BBAB47' }}
                   />
@@ -771,7 +820,7 @@ export default function Login({ onLoginSuccess }: LoginProps) {
                 <button
                   type="button"
                   onClick={() => {
-                    const target = loginId.trim() || 'noreply@sahoosweets.in';
+                    const target = loginId.trim() || 'demo@sahoosweets.in';
                     localStorage.setItem('isAuthenticated', 'true');
                     localStorage.setItem('userPhone', target);
                     localStorage.setItem('userRole', loginRole);
@@ -819,15 +868,16 @@ export default function Login({ onLoginSuccess }: LoginProps) {
                 />
               </div>
               <div>
-                <label className="block text-[10px] font-black text-black uppercase">Email Address (Recommended) *</label>
+                <label className="block text-[10px] font-black text-black uppercase">Email Address (Recommended)</label>
                 <input 
+                  id="signup-email-input"
                   type="email" 
                   value={signupEmail} 
                   onChange={e => {
                     setSignupEmail(e.target.value);
                     if (signupError) setSignupError('');
                   }} 
-                  placeholder="noreply@sahoosweets.in" 
+                  placeholder="you@gmail.com" 
                   className="w-full px-3 py-1.5 border rounded-xl text-xs font-black text-black focus:outline-none" 
                   style={{ backgroundColor: '#f2c98320', borderColor: '#BBAB47' }} 
                 />
@@ -835,6 +885,7 @@ export default function Login({ onLoginSuccess }: LoginProps) {
               <div>
                 <label className="block text-[10px] font-black text-black uppercase">Phone Number (+91)</label>
                 <input 
+                  id="signup-phone-input"
                   type="tel" 
                   maxLength={10} 
                   value={signupPhone} 
@@ -842,11 +893,36 @@ export default function Login({ onLoginSuccess }: LoginProps) {
                     setSignupPhone(e.target.value);
                     if (signupError) setSignupError('');
                   }} 
-                  placeholder="8763332962" 
+                  placeholder="10-digit mobile number" 
                   className="w-full px-3 py-1.5 border rounded-xl text-xs font-black text-black focus:outline-none" 
                   style={{ backgroundColor: '#f2c98320', borderColor: '#BBAB47' }} 
                 />
               </div>
+
+              {/* Choose where to receive Signup OTP if both Email & Phone are provided */}
+              {signupEmail.trim() && signupPhone.trim() && (
+                <div className="p-2 rounded-xl border bg-amber-50/70 space-y-1 animate-fadeIn" style={{ borderColor: '#BBAB47' }}>
+                  <p className="text-[10px] font-black text-amber-950 uppercase">Send Verification OTP To:</p>
+                  <div className="grid grid-cols-2 gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => setSignupOtpChannel('email')}
+                      className={`py-1 px-2 rounded-lg text-[10px] font-black flex items-center justify-center space-x-1 cursor-pointer transition ${signupOtpChannel === 'email' ? 'bg-black text-amber-400 shadow' : 'bg-white text-gray-700 border border-amber-200'}`}
+                    >
+                      <Mail className="w-3 h-3" />
+                      <span>This Email</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setSignupOtpChannel('phone')}
+                      className={`py-1 px-2 rounded-lg text-[10px] font-black flex items-center justify-center space-x-1 cursor-pointer transition ${signupOtpChannel === 'phone' ? 'bg-black text-amber-400 shadow' : 'bg-white text-gray-700 border border-amber-200'}`}
+                    >
+                      <Smartphone className="w-3 h-3" />
+                      <span>This Mobile</span>
+                    </button>
+                  </div>
+                </div>
+              )}
 
               {/* Admin Security PIN (Only displayed when Admin role is selected) */}
               {signupRole === 'admin' && (
@@ -958,15 +1034,15 @@ export default function Login({ onLoginSuccess }: LoginProps) {
                       <button
                         type="button"
                         onClick={() => {
-                          setSignupEmail('noreply@sahoosweets.in');
-                          setSignupPhone('');
+                          setSignupOtpChannel('email');
                           setSignupError('');
                           setCanSwitchSignupToEmail(false);
+                          setTimeout(() => document.getElementById('signup-email-input')?.focus(), 50);
                         }}
                         className="w-full py-1 px-2.5 bg-amber-600 hover:bg-amber-700 text-white font-black rounded-lg text-[11px] flex items-center justify-center space-x-1 transition cursor-pointer"
                       >
                         <Mail className="w-3 h-3" />
-                        <span>Use Email Registration ("Sahoo Sweets") ➔</span>
+                        <span>Enter Email for Registration OTP ➔</span>
                       </button>
                     )}
                     {signupError.includes('waking up') && (
