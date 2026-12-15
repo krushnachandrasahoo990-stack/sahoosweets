@@ -120,22 +120,10 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
   const [isProcessing, setIsProcessing] = useState<boolean>(false);
   const [isSuccessScreen, setIsSuccessScreen] = useState<boolean>(false);
 
-  // Reset modal transient payment session when closed
-  useEffect(() => {
-    if (!isOpen) {
-      setPaymentSession(null);
-      setUtrInput('');
-      setQrTimer(300);
-      setCheckoutError('');
-      setIsProcessing(false);
-    }
-  }, [isOpen]);
-
-  if (!isOpen) return null;
-
-  // Calculate pricing
-  const itemTotal = cartData.reduce((sum, item) => sum + (item.price * item.qty), 0);
-  const totalCount = cartData.reduce((sum, item) => sum + item.qty, 0);
+  // Safe pricing calculations (computed unconditionally so hooks below never run after an early return)
+  const safeCartData = Array.isArray(cartData) ? cartData : [];
+  const itemTotal = safeCartData.reduce((sum, item) => sum + (item.price * item.qty), 0);
+  const totalCount = safeCartData.reduce((sum, item) => sum + item.qty, 0);
 
   // Delivery fee logic (Free delivery if items >= 399)
   const isFreeDelivery = itemTotal >= 399;
@@ -158,6 +146,233 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
   const sahooMoneyApplied = (useSahooMoney && sahooMoneyBalance > 0) ? Math.min(sahooMoneyBalance, subtotalBeforeWallet) : 0;
   const finalPayable = Math.max(0, subtotalBeforeWallet - sahooMoneyApplied);
   const totalSavings = totalDiscount + (isFreeDelivery ? 35 : 0) + 10 + sahooMoneyApplied;
+
+  // Reset modal transient payment session when closed
+  useEffect(() => {
+    if (!isOpen) {
+      setPaymentSession(null);
+      setUtrInput('');
+      setQrTimer(300);
+      setCheckoutError('');
+      setIsProcessing(false);
+    }
+  }, [isOpen]);
+
+  // Build clean order payload for COD or online payment draft
+  const buildOrderDraft = useCallback((effectiveMethod: string, channelLabel: string, txRef = '') => {
+    const orderId = `SS-${Math.floor(100000 + Math.random() * 900000)}`;
+    const currentTime = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    const fullAddress = `${currentAddress?.address || ''}, ${currentAddress?.city || ''} - ${currentAddress?.pin || ''}`;
+    const deliveryNote = selectedInstructions.join(', ') + (customDeliveryNote ? ` (${customDeliveryNote})` : '');
+    let userIdentifier = '8763332962';
+    try {
+      userIdentifier = localStorage.getItem('userPhone') || '8763332962';
+    } catch {}
+
+    const paymentLabel =
+      sahooMoneyApplied > 0 && finalPayable === 0 ? `Sahoo Money Wallet (₹${sahooMoneyApplied})` :
+      sahooMoneyApplied > 0 ? `Sahoo Money (₹${sahooMoneyApplied}) + ${channelLabel}` :
+      effectiveMethod === 'COD' ? 'Cash on Delivery (COD)' :
+      channelLabel;
+
+    return {
+      id: orderId,
+      userIdentifier,
+      date: `Today, ${currentTime}`,
+      rawDate: new Date().toISOString(),
+      customerName: currentAddress?.name || 'Customer',
+      customerPhone: currentAddress?.phone || '8763332962',
+      itemsList: safeCartData.map(c => {
+        const variantMatch = String(c.name || '').match(/\(([^)]+)\)\s*$/);
+        const variant = variantMatch ? variantMatch[1] : '';
+        const unit = variant.toLowerCase().includes('kg') ? 'kg' : variant.toLowerCase().includes('g') ? 'g' : variant.toLowerCase().includes('plate') ? 'plate' : 'pcs';
+        return {
+          productId: c.id || '',
+          name: c.name,
+          variant,
+          unit,
+          qty: c.qty,
+          unitPrice: c.price,
+          price: c.price,
+          lineTotal: c.price * c.qty,
+          img: c.img
+        };
+      }),
+      items: safeCartData.map(c => `${c.name} (x${c.qty})`).join(', '),
+      subtotal: itemTotal,
+      itemTotal,
+      deliveryFee,
+      tip: selectedTip,
+      platformFee,
+      discount: totalDiscount,
+      grandTotal: finalPayable,
+      total: finalPayable,
+      sahooMoneyUsed: sahooMoneyApplied,
+      pointsEarned: earnableRewardPoints,
+      statusIndex: 0,
+      steps: ['Order Confirmed', 'Placed', 'Shipped/Preparing', 'Out for Delivery', 'Delivered'],
+      payment: paymentLabel,
+      paymentMethod: effectiveMethod,
+      paymentDetails: {
+        paymentMethod: effectiveMethod,
+        paymentStatus: effectiveMethod === 'COD' && finalPayable > 0 ? 'Pending' : 'Paid',
+        transactionRef: txRef || (effectiveMethod === 'COD' ? 'COD' : ''),
+        amount: finalPayable,
+        walletAmountUsed: sahooMoneyApplied
+      },
+      address: fullAddress,
+      deliveryDetails: {
+        recipientName: currentAddress?.name || 'Customer',
+        contactPhone: currentAddress?.phone || '8763332962',
+        address: fullAddress,
+        landmark: '',
+        deliveryInstructions: deliveryNote,
+        deliveryStatus: 'Order Confirmed'
+      },
+      deliveryInstructions: deliveryNote,
+      cookingInstruction: cookingInstruction || 'Pack securely in traditional sweet box',
+      partner: {
+        name: 'Ramesh Kumar',
+        phone: '+91 98612 34567',
+        rating: 4.9,
+        deliveries: '1,420+',
+        avatar: 'https://images.unsplash.com/photo-1534528741775-53994a69daeb?w=150&auto=format&fit=crop&q=80',
+        badge: 'Vaccinated • Mask & Sanitizer Checked'
+      },
+      estimatedMinutes: 28
+    };
+  }, [
+    safeCartData,
+    cookingInstruction,
+    currentAddress,
+    customDeliveryNote,
+    deliveryFee,
+    earnableRewardPoints,
+    finalPayable,
+    itemTotal,
+    platformFee,
+    sahooMoneyApplied,
+    selectedInstructions,
+    selectedTip,
+    totalDiscount
+  ]);
+
+  const finalizeConfirmedOrder = useCallback((savedOrder: any, updatedMenu?: any[]) => {
+    if (isSuccessScreen) return;
+    setPaymentSession(prev => prev ? { ...prev, status: 'PAID' } : null);
+
+    if (sahooMoneyApplied > 0 && onDeductSahooMoney) {
+      onDeductSahooMoney(sahooMoneyApplied);
+    }
+    if (onEarnRewardPoints) {
+      onEarnRewardPoints(earnableRewardPoints);
+    }
+
+    setIsProcessing(false);
+    setIsSuccessScreen(true);
+
+    setTimeout(() => {
+      onOrderSuccess(savedOrder, updatedMenu);
+      onClearCart();
+      setIsSuccessScreen(false);
+      setPaymentSession(null);
+      setUtrInput('');
+      onClose();
+    }, 1500);
+  }, [
+    earnableRewardPoints,
+    isSuccessScreen,
+    onClearCart,
+    onClose,
+    onDeductSahooMoney,
+    onEarnRewardPoints,
+    onOrderSuccess,
+    sahooMoneyApplied
+  ]);
+
+  // Initiate a 5-minute online payment / QR attempt on backend (NEVER confirms order early)
+  const startOnlinePaymentSession = useCallback(async (method: string, channel: string, customVpa = '') => {
+    if (safeCartData.length === 0 || isInitiatingPayment || finalPayable <= 0) return;
+
+    setCheckoutError('');
+    setIsInitiatingPayment(true);
+    setQrImgFailed(false);
+    setUtrInput('');
+
+    const draft = buildOrderDraft(method, channel);
+    const res = await initiatePaymentApi({
+      paymentMethod: method,
+      paymentChannel: channel,
+      upiId: customVpa,
+      amount: finalPayable,
+      orderDraft: draft
+    });
+
+    setIsInitiatingPayment(false);
+
+    if (!res?.success) {
+      setCheckoutError(res?.message || 'Unable to start payment session. Please check stock or retry.');
+      return;
+    }
+
+    const expMs = res.expiresAt ? new Date(res.expiresAt).getTime() : Date.now() + 5 * 60 * 1000;
+    setQrTimer(300);
+    setPaymentSession({
+      paymentId: res.paymentId,
+      method,
+      channel,
+      amount: res.amount ?? finalPayable,
+      merchantUpiId: res.merchantUpiId || '8763332962@ybl',
+      qrPayload: res.qrPayload || '',
+      status: 'PENDING',
+      expiresAt: expMs
+    });
+  }, [buildOrderDraft, safeCartData.length, finalPayable, isInitiatingPayment]);
+
+  // Auto-generate 5-minute QR Code when entering QR_CODE option
+  useEffect(() => {
+    if (
+      isOpen &&
+      checkoutStep === 'payment' &&
+      paymentMethod === 'QR_CODE' &&
+      finalPayable > 0 &&
+      !paymentSession &&
+      !isInitiatingPayment &&
+      !isSuccessScreen
+    ) {
+      startOnlinePaymentSession('QR_CODE', 'QR Code (UPI Scan)');
+    }
+  }, [isOpen, checkoutStep, paymentMethod, finalPayable, paymentSession, isInitiatingPayment, isSuccessScreen, startOnlinePaymentSession]);
+
+  // Live 5-minute countdown + 3-second polling for payment confirmation
+  useEffect(() => {
+    if (!isOpen || !paymentSession || paymentSession.status !== 'PENDING' || isSuccessScreen) return;
+
+    const tickId = setInterval(() => {
+      const secs = Math.max(0, Math.ceil((paymentSession.expiresAt - Date.now()) / 1000));
+      setQrTimer(secs);
+      if (secs <= 0) {
+        setPaymentSession(prev => prev ? { ...prev, status: 'EXPIRED' } : null);
+      }
+    }, 1000);
+
+    const pollId = setInterval(async () => {
+      const statusRes = await checkPaymentStatusApi(paymentSession.paymentId);
+      if (statusRes?.status === 'PAID' && statusRes?.order) {
+        finalizeConfirmedOrder(statusRes.order, statusRes.updatedMenu);
+      } else if (statusRes?.status === 'EXPIRED') {
+        setQrTimer(0);
+        setPaymentSession(prev => prev ? { ...prev, status: 'EXPIRED' } : null);
+      }
+    }, 3000);
+
+    return () => {
+      clearInterval(tickId);
+      clearInterval(pollId);
+    };
+  }, [isOpen, paymentSession, isSuccessScreen, finalizeConfirmedOrder]);
+
+  if (!isOpen) return null;
 
   // Delivery instructions tags
   const deliveryTags = [
@@ -233,220 +448,6 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
     const secs = seconds % 60;
     return `${mins}:${secs < 10 ? '0' : ''}${secs}`;
   };
-
-  // Build clean order payload for COD or online payment draft
-  const buildOrderDraft = useCallback((effectiveMethod: string, channelLabel: string, txRef = '') => {
-    const orderId = `SS-${Math.floor(100000 + Math.random() * 900000)}`;
-    const currentTime = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-    const fullAddress = `${currentAddress.address}, ${currentAddress.city} - ${currentAddress.pin}`;
-    const deliveryNote = selectedInstructions.join(', ') + (customDeliveryNote ? ` (${customDeliveryNote})` : '');
-    let userIdentifier = '8763332962';
-    try {
-      userIdentifier = localStorage.getItem('userPhone') || '8763332962';
-    } catch {}
-
-    const paymentLabel =
-      sahooMoneyApplied > 0 && finalPayable === 0 ? `Sahoo Money Wallet (₹${sahooMoneyApplied})` :
-      sahooMoneyApplied > 0 ? `Sahoo Money (₹${sahooMoneyApplied}) + ${channelLabel}` :
-      effectiveMethod === 'COD' ? 'Cash on Delivery (COD)' :
-      channelLabel;
-
-    return {
-      id: orderId,
-      userIdentifier,
-      date: `Today, ${currentTime}`,
-      rawDate: new Date().toISOString(),
-      customerName: currentAddress.name || 'Customer',
-      customerPhone: currentAddress.phone || '8763332962',
-      itemsList: cartData.map(c => {
-        const variantMatch = String(c.name || '').match(/\(([^)]+)\)\s*$/);
-        const variant = variantMatch ? variantMatch[1] : '';
-        const unit = variant.toLowerCase().includes('kg') ? 'kg' : variant.toLowerCase().includes('g') ? 'g' : variant.toLowerCase().includes('plate') ? 'plate' : 'pcs';
-        return {
-          productId: c.id || '',
-          name: c.name,
-          variant,
-          unit,
-          qty: c.qty,
-          unitPrice: c.price,
-          price: c.price,
-          lineTotal: c.price * c.qty,
-          img: c.img
-        };
-      }),
-      items: cartData.map(c => `${c.name} (x${c.qty})`).join(', '),
-      subtotal: itemTotal,
-      itemTotal,
-      deliveryFee,
-      tip: selectedTip,
-      platformFee,
-      discount: totalDiscount,
-      grandTotal: finalPayable,
-      total: finalPayable,
-      sahooMoneyUsed: sahooMoneyApplied,
-      pointsEarned: earnableRewardPoints,
-      statusIndex: 0,
-      steps: ['Order Confirmed', 'Placed', 'Shipped/Preparing', 'Out for Delivery', 'Delivered'],
-      payment: paymentLabel,
-      paymentMethod: effectiveMethod,
-      paymentDetails: {
-        paymentMethod: effectiveMethod,
-        paymentStatus: effectiveMethod === 'COD' && finalPayable > 0 ? 'Pending' : 'Paid',
-        transactionRef: txRef || (effectiveMethod === 'COD' ? 'COD' : ''),
-        amount: finalPayable,
-        walletAmountUsed: sahooMoneyApplied
-      },
-      address: fullAddress,
-      deliveryDetails: {
-        recipientName: currentAddress.name || 'Customer',
-        contactPhone: currentAddress.phone || '8763332962',
-        address: fullAddress,
-        landmark: '',
-        deliveryInstructions: deliveryNote,
-        deliveryStatus: 'Order Confirmed'
-      },
-      deliveryInstructions: deliveryNote,
-      cookingInstruction: cookingInstruction || 'Pack securely in traditional sweet box',
-      partner: {
-        name: 'Ramesh Kumar',
-        phone: '+91 98612 34567',
-        rating: 4.9,
-        deliveries: '1,420+',
-        avatar: 'https://images.unsplash.com/photo-1534528741775-53994a69daeb?w=150&auto=format&fit=crop&q=80',
-        badge: 'Vaccinated • Mask & Sanitizer Checked'
-      },
-      estimatedMinutes: 28
-    };
-  }, [
-    cartData,
-    cookingInstruction,
-    currentAddress,
-    customDeliveryNote,
-    deliveryFee,
-    earnableRewardPoints,
-    finalPayable,
-    itemTotal,
-    platformFee,
-    sahooMoneyApplied,
-    selectedInstructions,
-    selectedTip,
-    totalDiscount
-  ]);
-
-  const finalizeConfirmedOrder = useCallback((savedOrder: any, updatedMenu?: any[]) => {
-    if (isSuccessScreen) return;
-    setPaymentSession(prev => prev ? { ...prev, status: 'PAID' } : null);
-
-    if (sahooMoneyApplied > 0 && onDeductSahooMoney) {
-      onDeductSahooMoney(sahooMoneyApplied);
-    }
-    if (onEarnRewardPoints) {
-      onEarnRewardPoints(earnableRewardPoints);
-    }
-
-    setIsProcessing(false);
-    setIsSuccessScreen(true);
-
-    setTimeout(() => {
-      onOrderSuccess(savedOrder, updatedMenu);
-      onClearCart();
-      setIsSuccessScreen(false);
-      setPaymentSession(null);
-      setUtrInput('');
-      onClose();
-    }, 1500);
-  }, [
-    earnableRewardPoints,
-    isSuccessScreen,
-    onClearCart,
-    onClose,
-    onDeductSahooMoney,
-    onEarnRewardPoints,
-    onOrderSuccess,
-    sahooMoneyApplied
-  ]);
-
-  // Initiate a 5-minute online payment / QR attempt on backend (NEVER confirms order early)
-  const startOnlinePaymentSession = useCallback(async (method: string, channel: string, customVpa = '') => {
-    if (cartData.length === 0 || isInitiatingPayment || finalPayable <= 0) return;
-
-    setCheckoutError('');
-    setIsInitiatingPayment(true);
-    setQrImgFailed(false);
-    setUtrInput('');
-
-    const draft = buildOrderDraft(method, channel);
-    const res = await initiatePaymentApi({
-      paymentMethod: method,
-      paymentChannel: channel,
-      upiId: customVpa,
-      amount: finalPayable,
-      orderDraft: draft
-    });
-
-    setIsInitiatingPayment(false);
-
-    if (!res?.success) {
-      setCheckoutError(res?.message || 'Unable to start payment session. Please check stock or retry.');
-      return;
-    }
-
-    const expMs = res.expiresAt ? new Date(res.expiresAt).getTime() : Date.now() + 5 * 60 * 1000;
-    setQrTimer(300);
-    setPaymentSession({
-      paymentId: res.paymentId,
-      method,
-      channel,
-      amount: res.amount ?? finalPayable,
-      merchantUpiId: res.merchantUpiId || '8763332962@ybl',
-      qrPayload: res.qrPayload || '',
-      status: 'PENDING',
-      expiresAt: expMs
-    });
-  }, [buildOrderDraft, cartData.length, finalPayable, isInitiatingPayment]);
-
-  // Auto-generate 5-minute QR Code when entering QR_CODE option
-  useEffect(() => {
-    if (
-      isOpen &&
-      checkoutStep === 'payment' &&
-      paymentMethod === 'QR_CODE' &&
-      finalPayable > 0 &&
-      !paymentSession &&
-      !isInitiatingPayment &&
-      !isSuccessScreen
-    ) {
-      startOnlinePaymentSession('QR_CODE', 'QR Code (UPI Scan)');
-    }
-  }, [isOpen, checkoutStep, paymentMethod, finalPayable, paymentSession, isInitiatingPayment, isSuccessScreen, startOnlinePaymentSession]);
-
-  // Live 5-minute countdown + 3-second polling for payment confirmation
-  useEffect(() => {
-    if (!paymentSession || paymentSession.status !== 'PENDING' || isSuccessScreen) return;
-
-    const tickId = setInterval(() => {
-      const secs = Math.max(0, Math.ceil((paymentSession.expiresAt - Date.now()) / 1000));
-      setQrTimer(secs);
-      if (secs <= 0) {
-        setPaymentSession(prev => prev ? { ...prev, status: 'EXPIRED' } : null);
-      }
-    }, 1000);
-
-    const pollId = setInterval(async () => {
-      const statusRes = await checkPaymentStatusApi(paymentSession.paymentId);
-      if (statusRes?.status === 'PAID' && statusRes?.order) {
-        finalizeConfirmedOrder(statusRes.order, statusRes.updatedMenu);
-      } else if (statusRes?.status === 'EXPIRED') {
-        setQrTimer(0);
-        setPaymentSession(prev => prev ? { ...prev, status: 'EXPIRED' } : null);
-      }
-    }, 3000);
-
-    return () => {
-      clearInterval(tickId);
-      clearInterval(pollId);
-    };
-  }, [paymentSession, isSuccessScreen, finalizeConfirmedOrder]);
 
   // Immediate confirmation ONLY for COD or ₹0 remaining Sahoo Money Wallet
   const handleConfirmImmediateOrder = async () => {
@@ -670,7 +671,7 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
                           setShowAddressPicker(false);
                         }}
                         className={`p-2.5 rounded-xl border text-xs cursor-pointer transition flex items-center justify-between ${
-                          addr.id === currentAddress.id
+                          addr.id === currentAddress?.id
                             ? 'bg-orange-50/60 border-orange-400 text-orange-900 font-bold'
                             : 'bg-gray-50 border-gray-200 text-gray-700 hover:bg-gray-100'
                         }`}
@@ -679,7 +680,7 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
                           <p className="font-extrabold">{addr.name} ({addr.city})</p>
                           <p className="text-[11px] text-gray-500">{addr.address} - {addr.pin}</p>
                         </div>
-                        {addr.id === currentAddress.id && (
+                        {addr.id === currentAddress?.id && (
                           <span className="text-[9px] font-black bg-orange-600 text-white px-2 py-0.5 rounded-full">
                             SELECTED
                           </span>
@@ -1091,7 +1092,7 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
                   <span className="text-[11px] font-extrabold bg-emerald-50 text-emerald-700 px-2.5 py-1 rounded-full">
                     🛡️ 100% Secure Checkout
                   </span>
-                  <p className="text-[10px] text-gray-400 mt-1">{totalCount} items to {currentAddress.city}</p>
+                  <p className="text-[10px] text-gray-400 mt-1">{totalCount} items to {currentAddress?.city || 'Puri'}</p>
                 </div>
               </div>
 
