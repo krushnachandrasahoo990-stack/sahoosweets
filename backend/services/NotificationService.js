@@ -59,26 +59,33 @@ class NotificationService {
   }
 
   async sendViaBrevoHttpsApi({ apiKey, senderName, fromEmail, toEmail, subject, htmlContent, textContent }) {
-    const response = await fetch('https://api.brevo.com/v3/smtp/email', {
-      method: 'POST',
-      headers: {
-        'accept': 'application/json',
-        'api-key': apiKey,
-        'content-type': 'application/json'
-      },
-      body: JSON.stringify({
-        sender: { name: senderName, email: fromEmail },
-        to: [{ email: toEmail }],
-        subject,
-        htmlContent,
-        textContent
-      })
-    });
-    const data = await response.json().catch(() => ({}));
-    if (!response.ok) {
-      throw new Error(data.message || `Brevo HTTPS API returned status ${response.status}`);
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 12000);
+    try {
+      const response = await fetch('https://api.brevo.com/v3/smtp/email', {
+        method: 'POST',
+        headers: {
+          'accept': 'application/json',
+          'api-key': apiKey,
+          'content-type': 'application/json'
+        },
+        body: JSON.stringify({
+          sender: { name: senderName, email: fromEmail },
+          to: [{ email: toEmail }],
+          subject,
+          htmlContent,
+          textContent
+        }),
+        signal: controller.signal
+      });
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) {
+        throw new Error(data.message || `Brevo HTTPS API returned status ${response.status}`);
+      }
+      return data;
+    } finally {
+      clearTimeout(timeoutId);
     }
-    return data;
   }
 
   async sendEmailOtp(email, otp, type = 'Login') {
@@ -123,26 +130,45 @@ class NotificationService {
     const textContent = `SAHOO SWEETS - LOGIN OTP\n\nYour 6-digit verification code is: ${otp}\n\nThis OTP is valid for 5 minutes.\nSahoo Sweets, Nagapur, Near Punjab National Bank, Gop, Puri\nDelivery Helpline: +91 8763332962 • noreply@sahoosweets.in`;
 
     // Option 1: Brevo HTTPS Transactional Email API (Port 443 — immune to Render/cloud SMTP port blocks)
-    const brevoApiKey = process.env.BREVO_API_KEY || (String(process.env.SMTP_PASS || '').startsWith('xkeysib-') ? process.env.SMTP_PASS : '');
+    const rawBrevoKey = process.env.BREVO_API_KEY || (String(process.env.SMTP_PASS || '').trim().startsWith('xkeysib-') ? process.env.SMTP_PASS : '');
+    const brevoApiKey = String(rawBrevoKey || '').trim();
     if (brevoApiKey) {
-      try {
-        const apiRes = await this.sendViaBrevoHttpsApi({
-          apiKey: brevoApiKey,
-          senderName,
-          fromEmail,
-          toEmail: email,
-          subject,
-          htmlContent,
-          textContent
-        });
+      const candidateSenders = [fromEmail];
+      const smtpUser = String(process.env.SMTP_USER || '').trim();
+      if (smtpUser && smtpUser.includes('@') && !smtpUser.endsWith('@smtp-brevo.com') && smtpUser !== fromEmail) {
+        candidateSenders.push(smtpUser);
+      }
+      let lastApiErr = null;
+      for (const senderEmail of candidateSenders) {
+        try {
+          const apiRes = await this.sendViaBrevoHttpsApi({
+            apiKey: brevoApiKey,
+            senderName,
+            fromEmail: senderEmail,
+            toEmail: email,
+            subject,
+            htmlContent,
+            textContent
+          });
+          return {
+            success: true,
+            provider: 'brevo-https-api',
+            id: apiRes.messageId || 'brevo-api',
+            message: `OTP sent under "${senderName}" to ${email}. Please check your Inbox and Spam/Junk folder.`
+          };
+        } catch (apiErr) {
+          lastApiErr = apiErr;
+          console.warn(`[Brevo HTTPS API Warning] sender=${senderEmail}:`, apiErr.message);
+        }
+      }
+
+      // Do NOT fall through silently to blocked Render SMTP port 587 if BREVO_API_KEY was explicitly provided
+      if (process.env.BREVO_API_KEY) {
         return {
-          success: true,
-          provider: 'brevo-https-api',
-          id: apiRes.messageId || 'brevo-api',
-          message: `OTP sent under "${senderName}" to ${email}. Please check your Inbox and Spam/Junk folder.`
+          success: false,
+          code: 'BREVO_API_FAILED',
+          message: `Brevo API delivery failed: ${lastApiErr?.message || 'Check BREVO_API_KEY and verify OTP_FROM_EMAIL in Brevo Senders.'}`
         };
-      } catch (apiErr) {
-        console.warn('[Brevo HTTPS API Warning]:', apiErr.message);
       }
     }
 

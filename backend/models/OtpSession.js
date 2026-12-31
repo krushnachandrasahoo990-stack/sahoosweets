@@ -12,7 +12,7 @@ const otpSessionSchema = new mongoose.Schema({
   email: { type: String },
   password: { type: String },
   lastSentAt: { type: Date, default: Date.now },
-  createdAt: { type: Date, default: Date.now, expires: 300 } // Explicit MongoDB TTL index (expireAfterSeconds: 300)
+  createdAt: { type: Date, default: Date.now }
 }, { timestamps: true });
 
 otpSessionSchema.index({ createdAt: 1 }, { expireAfterSeconds: 300 });
