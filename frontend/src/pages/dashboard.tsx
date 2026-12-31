@@ -5,18 +5,28 @@ import {
   ChevronLeft, ArrowRight, ShoppingBag, X, Plus, Home, BookOpen, LogOut, 
   Trash2, PhoneCall, CheckCircle2, User, Edit3, Truck, XCircle, Eye, 
   CreditCard, ShieldCheck, Download, QrCode, Timer, RefreshCw, Send, Sparkles, Navigation,
-  Package, Check, AlertCircle, ToggleLeft, ToggleRight, Coffee, ChefHat
+  Package, Check, AlertCircle, ToggleLeft, ToggleRight, Coffee, ChefHat,
+  Bell, Store, AlertTriangle, Clock
 } from 'lucide-react';
 import VegBadge from '../components/VegBadge';
 import CheckoutModal from '../components/CheckoutModal';
 import LiveTrackingModal from '../components/LiveTrackingModal';
 import RatingModal from '../components/RatingModal';
+import { fuzzyFilter } from '../utils/fuzzySearch';
 import {
   getSweetsMenu,
   createMenuItemApi,
   updateMenuItemStockApi,
   toggleMenuItemStockApi,
+  fetchOutletsApi,
+  createOutletApi,
+  fetchRecommendationsApi,
+  addCartItemApi,
+  removeCartItemApi,
+  clearCartApi,
   fetchOrdersApi,
+  fetchAdminSalesApi,
+  fetchAdminRatingsApi,
   createOrderApi,
   updateOrderStatusApi,
   cancelOrderApi,
@@ -24,7 +34,9 @@ import {
   fetchUserProfileApi,
   updateUserProfileApi,
   convertRewardsApi,
-  rechargeWalletApi
+  rechargeWalletApi,
+  fetchNotificationsApi,
+  markNotificationReadApi
 } from '../services/api';
 
 interface DashboardProps {
@@ -74,8 +86,9 @@ export default function Dashboard({ userRole = 'customer', onLogout, onSwitchRol
     }))
   );
 
-  // Admin stock & new item creation states
+  // Admin stock, outlets, ratings & notifications states
   const [stockDrafts, setStockDrafts] = useState<{ [id: string]: string }>({});
+  const [thresholdDrafts, setThresholdDrafts] = useState<{ [id: string]: string }>({});
   const [showAddMenuItem, setShowAddMenuItem] = useState(false);
   const [newItemName, setNewItemName] = useState('');
   const [newItemCategory, setNewItemCategory] = useState<'sweets' | 'breakfast'>('sweets');
@@ -83,8 +96,57 @@ export default function Dashboard({ userRole = 'customer', onLogout, onSwitchRol
   const [newItemVariant, setNewItemVariant] = useState('1 Pc');
   const [newItemStock, setNewItemStock] = useState('50');
   const [newItemUnit, setNewItemUnit] = useState('pcs');
+  const [newItemLowThreshold, setNewItemLowThreshold] = useState('10');
   const [newItemDesc, setNewItemDesc] = useState('');
   const [adminActionMsg, setAdminActionMsg] = useState('');
+
+  // Multi-outlet LLD states
+  const [outlets, setOutlets] = useState<any[]>([
+    {
+      id: 'outlet-1',
+      name: 'Sahoo Sweets',
+      area: 'Nagapur, Gop',
+      address: 'Nagapur, Near Punjab National Bank, Gop, Puri',
+      city: 'Puri',
+      pin: '752110',
+      phone: '+91 8763332962',
+      upiId: 'paytmqr5o31tt@ptys',
+      isPrimary: true,
+      isOpen: true
+    }
+  ]);
+  const [selectedOutlet, setSelectedOutlet] = useState<any>(() => {
+    try {
+      const saved = localStorage.getItem('sahooSelectedOutlet');
+      if (saved) return JSON.parse(saved);
+    } catch {}
+    return {
+      id: 'outlet-1',
+      name: 'Sahoo Sweets',
+      area: 'Nagapur, Gop',
+      address: 'Nagapur, Near Punjab National Bank, Gop, Puri',
+      city: 'Puri',
+      pin: '752110',
+      phone: '+91 8763332962',
+      upiId: 'paytmqr5o31tt@ptys',
+      isPrimary: true,
+      isOpen: true
+    };
+  });
+  const [outletSearchTerm, setOutletSearchTerm] = useState('');
+  const [showAddOutletForm, setShowAddOutletForm] = useState(false);
+  const [newOutletName, setNewOutletName] = useState('');
+  const [newOutletArea, setNewOutletArea] = useState('');
+  const [newOutletAddress, setNewOutletAddress] = useState('');
+  const [newOutletCity, setNewOutletCity] = useState('Puri');
+  const [newOutletPin, setNewOutletPin] = useState('752110');
+  const [newOutletPhone, setNewOutletPhone] = useState('+91 8763332962');
+
+  // Recommendations, Admin ratings & in-app notifications
+  const [recommendedProducts, setRecommendedProducts] = useState<any[]>([]);
+  const [adminRatings, setAdminRatings] = useState<any[]>([]);
+  const [notifications, setNotifications] = useState<any[]>([]);
+  const [isNotifOpen, setIsNotifOpen] = useState(false);
 
   const [favorites, setFavorites] = useState<string[]>(() => {
     try { return JSON.parse(localStorage.getItem('sahooSweetsFavorites') || '[]'); } catch { return []; }
@@ -270,7 +332,16 @@ export default function Dashboard({ userRole = 'customer', onLogout, onSwitchRol
       }
     }).catch(() => {});
 
-    // 3. Fetch Menu & Stock Status from MongoDB
+    // 3. Fetch Outlets & Menu from MongoDB
+    fetchOutletsApi().then((res: any) => {
+      if (res?.success && Array.isArray(res.outlets) && res.outlets.length > 0) {
+        setOutlets(res.outlets);
+        if (res.autoSelectSingle || res.outlets.length === 1) {
+          setSelectedOutlet(res.outlets[0]);
+        }
+      }
+    }).catch(() => {});
+
     getSweetsMenu().then((items: any) => {
       if (Array.isArray(items) && items.length > 0) {
         setAllProducts(items);
@@ -280,7 +351,36 @@ export default function Dashboard({ userRole = 'customer', onLogout, onSwitchRol
         setOutOfStockItems(outOfStockIds);
       }
     }).catch(() => {});
+
+    // 4. Fetch Recommendations & Notifications
+    fetchRecommendationsApi(currentIdentifier, selectedOutlet?.id || 'outlet-1').then((recs: any) => {
+      if (Array.isArray(recs) && recs.length > 0) {
+        setRecommendedProducts(recs);
+      }
+    }).catch(() => {});
+
+    fetchNotificationsApi(currentIdentifier).then((notifs: any) => {
+      if (Array.isArray(notifs)) setNotifications(notifs);
+    }).catch(() => {});
+
+    // 5. Fetch Full Admin Analytics & Ratings when Admin
+    if (userRole === 'admin') {
+      fetchAdminSalesApi().then((res: any) => {
+        if (res?.success) {
+          if (Array.isArray(res.orders)) setPastOrders(res.orders);
+          if (Array.isArray(res.ratings)) setAdminRatings(res.ratings);
+          if (Array.isArray(res.outlets) && res.outlets.length > 0) setOutlets(res.outlets);
+        }
+      }).catch(() => {});
+      fetchAdminRatingsApi().then((res: any) => {
+        if (res?.success && Array.isArray(res.ratings)) setAdminRatings(res.ratings);
+      }).catch(() => {});
+    }
   }, [userRole]);
+
+  useEffect(() => {
+    try { localStorage.setItem('sahooSelectedOutlet', JSON.stringify(selectedOutlet)); } catch {}
+  }, [selectedOutlet]);
 
   // Price-wise points calculation helper: 1 point for every ₹10
   const getItemPoints = (price: number): number => {
@@ -366,12 +466,16 @@ export default function Dashboard({ userRole = 'customer', onLogout, onSwitchRol
     }
   };
 
-  // Update item stock quantity directly in MongoDB (Admin function)
+  // Update item stock quantity & low-stock threshold directly in MongoDB (Admin function)
   const handleSaveItemStock = async (item: any, overrideQty?: number) => {
     const rawVal = overrideQty !== undefined ? overrideQty : Number(stockDrafts[item.id] ?? item.stockQuantity ?? 0);
     const nextQty = Math.max(0, isNaN(rawVal) ? 0 : rawVal);
+    const rawThresh = thresholdDrafts[item.id] !== undefined ? Number(thresholdDrafts[item.id]) : (item.lowStockThreshold ?? 10);
+    const nextThresh = Math.max(0, isNaN(rawThresh) ? 10 : rawThresh);
+
     const res = await updateMenuItemStockApi(item.id, {
       stockQuantity: nextQty,
+      lowStockThreshold: nextThresh,
       isAvailable: nextQty > 0
     });
     if (res?.success && res.item) {
@@ -384,7 +488,12 @@ export default function Dashboard({ userRole = 'customer', onLogout, onSwitchRol
         delete copy[item.id];
         return copy;
       });
-      setAdminActionMsg(`Updated ${item.name} stock to ${nextQty} ${res.item.unit || 'pcs'}.`);
+      setThresholdDrafts(prev => {
+        const copy = { ...prev };
+        delete copy[item.id];
+        return copy;
+      });
+      setAdminActionMsg(`Updated ${item.name} stock to ${nextQty} ${res.item.unit || 'pcs'} (alert ≤ ${nextThresh}).`);
       setTimeout(() => setAdminActionMsg(''), 3000);
     } else {
       alert(res?.message || 'Unable to update stock.');
@@ -402,6 +511,8 @@ export default function Dashboard({ userRole = 'customer', onLogout, onSwitchRol
       variantLabel: newItemVariant.trim() || '1 Pc',
       stockQuantity: Number(newItemStock) || 50,
       unit: newItemUnit.trim() || 'pcs',
+      lowStockThreshold: Number(newItemLowThreshold) || 10,
+      outletId: selectedOutlet?.id || 'outlet-1',
       desc: newItemDesc.trim()
     });
     if (res?.success && res.item) {
@@ -413,6 +524,30 @@ export default function Dashboard({ userRole = 'customer', onLogout, onSwitchRol
       setTimeout(() => setAdminActionMsg(''), 3500);
     } else {
       alert(res?.message || 'Failed to add menu item.');
+    }
+  };
+
+  const handleCreateOutletSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!newOutletName.trim() || !newOutletAddress.trim()) return;
+    const res = await createOutletApi({
+      name: newOutletName.trim(),
+      area: newOutletArea.trim() || newOutletCity.trim(),
+      address: newOutletAddress.trim(),
+      city: newOutletCity.trim(),
+      pin: newOutletPin.trim(),
+      phone: newOutletPhone.trim()
+    });
+    if (res?.success && res.outlet) {
+      setOutlets(prev => [...prev, res.outlet]);
+      setNewOutletName('');
+      setNewOutletArea('');
+      setNewOutletAddress('');
+      setShowAddOutletForm(false);
+      setAdminActionMsg(`Added branch "${res.outlet.name}"!`);
+      setTimeout(() => setAdminActionMsg(''), 3500);
+    } else {
+      alert(res?.message || 'Failed to add branch.');
     }
   };
 
@@ -465,6 +600,16 @@ export default function Dashboard({ userRole = 'customer', onLogout, onSwitchRol
     setSelectedVariants((prev: {[key: string]: number}) => ({ ...prev, [id]: index }));
   };
 
+  const handleSelectOutlet = (outlet: any) => {
+    if (!outlet) return;
+    if (selectedOutlet?.id && selectedOutlet.id !== outlet.id && (cartData || []).length > 0) {
+      setCartData([]);
+      const currentId = localStorage.getItem('userPhone') || '8763332962';
+      clearCartApi(currentId).catch(() => {});
+    }
+    setSelectedOutlet(outlet);
+  };
+
   const addToCartFromItem = (item: any) => {
     if (outOfStockItems.includes(item.id)) {
       alert('Sorry, this sweet/snack is currently out of stock.');
@@ -479,8 +624,18 @@ export default function Dashboard({ userRole = 'customer', onLogout, onSwitchRol
       if (existing) {
         return (prev || []).map((c: any) => c.name === key ? { ...c, qty: c.qty + 1 } : c);
       }
-      return [...(prev || []), { id: item.id, name: key, price: variant.price, qty: 1, img: item.img }];
+      return [...(prev || []), { id: item.id, name: key, price: variant.price, qty: 1, img: item.img, outletId: selectedOutlet?.id || 'outlet-1' }];
     });
+
+    const currentId = localStorage.getItem('userPhone') || '8763332962';
+    addCartItemApi(currentId, selectedOutlet?.id || 'outlet-1', {
+      productId: item.id,
+      name: key,
+      variant: variant.label,
+      price: variant.price,
+      qty: 1,
+      img: item.img
+    }).catch(() => {});
   };
 
   const updateCartQtyByKey = (key: string, delta: number) => {
@@ -493,6 +648,14 @@ export default function Dashboard({ userRole = 'customer', onLogout, onSwitchRol
         return c;
       }).filter(Boolean);
     });
+
+    const currentId = localStorage.getItem('userPhone') || '8763332962';
+    if (delta > 0) {
+      const target = (cartData || []).find((c: any) => c.name === key);
+      if (target) addCartItemApi(currentId, selectedOutlet?.id || 'outlet-1', { ...target, qty: delta }).catch(() => {});
+    } else {
+      removeCartItemApi(currentId, key, delta).catch(() => {});
+    }
   };
 
   const toggleFavorite = (e: React.MouseEvent, id: string) => {
@@ -574,13 +737,25 @@ export default function Dashboard({ userRole = 'customer', onLogout, onSwitchRol
   };
 
   // Update order status (Admin & Tracking simulator)
-  const handleUpdateOrderStatus = (orderId: string, newStatusIndex: number) => {
-    const steps = ["Order Confirmed", "Placed", "Shipped/Preparing", "Out for Delivery", "Delivered"];
-    const statusText = steps[newStatusIndex] || 'Delivered';
+  const handleUpdateOrderStatus = async (orderId: string, newStatusIndex: number) => {
+    const steps = ["Order Confirmed", "Placed", "Preparing", "Out for Delivery", "Delivered"];
+    const statusText = newStatusIndex === -1 ? 'Cancelled' : (steps[newStatusIndex] || 'Delivered');
 
     setPastOrders((prev: any[]) => (prev || []).map((o: any) => {
       if (o.id === orderId) {
-        return { ...o, statusIndex: newStatusIndex, status: statusText };
+        const now = new Date();
+        const deliveredAt = newStatusIndex === 4 ? (o.deliveredAt || now.toISOString()) : o.deliveredAt;
+        const etaMs = o.estimatedDeliveryTime ? new Date(o.estimatedDeliveryTime).getTime() : now.getTime();
+        const diffMins = Math.round((now.getTime() - etaMs) / 60000);
+        const deliveryTimeliness = newStatusIndex === 4 ? (diffMins > 2 ? 'Delayed' : 'On Time') : o.deliveryTimeliness;
+        return {
+          ...o,
+          statusIndex: newStatusIndex,
+          status: statusText,
+          deliveredAt,
+          deliveryTimeliness,
+          delayMinutes: newStatusIndex === 4 && diffMins > 2 ? diffMins : 0
+        };
       }
       return o;
     }));
@@ -589,8 +764,10 @@ export default function Dashboard({ userRole = 'customer', onLogout, onSwitchRol
       setActiveTrackingOrder((prev: any) => ({ ...prev, statusIndex: newStatusIndex, status: statusText }));
     }
 
-    // Sync with backend MongoDB
-    updateOrderStatusApi(orderId, newStatusIndex, statusText).catch(() => {});
+    const res = await updateOrderStatusApi(orderId, newStatusIndex, statusText);
+    if (res?.success && res.order) {
+      setPastOrders((prev: any[]) => (prev || []).map((o: any) => (o.id === orderId ? res.order : o)));
+    }
   };
 
   const handleReorder = (order: any) => {
@@ -611,23 +788,50 @@ export default function Dashboard({ userRole = 'customer', onLogout, onSwitchRol
     setIsCartOpen(true);
   };
 
-  const filteredProducts = (allProducts || []).filter(item => {
+  const baseCategoryFiltered = (allProducts || []).filter(item => {
     if (currentFilter === 'favorites' && !(favorites || []).includes(item.id)) return false;
     if (currentFilter !== 'all' && currentFilter !== 'favorites') {
       if (item.category !== currentFilter) return false;
     }
-    if (searchTerm) {
-      const term = searchTerm.toLowerCase().trim();
-      if (term === 'sweets' || term === 'sweet' || term === 'mitha') {
-        return item.category === 'sweets';
-      }
-      if (term === 'breakfast' || term === 'snacks' || term === 'tiffin') {
-        return item.category === 'breakfast';
-      }
-      return item.name.toLowerCase().includes(term) || item.desc.toLowerCase().includes(term);
-    }
     return true;
   });
+
+  const filteredProducts = searchTerm.trim()
+    ? (() => {
+        const term = searchTerm.toLowerCase().trim();
+        if (term === 'sweets' || term === 'sweet' || term === 'mitha') {
+          return baseCategoryFiltered.filter((i) => i.category === 'sweets');
+        }
+        if (term === 'breakfast' || term === 'snacks' || term === 'tiffin') {
+          return baseCategoryFiltered.filter((i) => i.category === 'breakfast');
+        }
+        return fuzzyFilter(baseCategoryFiltered, searchTerm, (item) => [
+          item.name,
+          item.category,
+          item.badge,
+          item.desc,
+          ...(Array.isArray(item.tags) ? item.tags : [])
+        ]);
+      })()
+    : baseCategoryFiltered;
+
+  const filteredOutlets = outletSearchTerm.trim()
+    ? fuzzyFilter(outlets || [], outletSearchTerm, (o) => [
+        o.name,
+        o.area,
+        o.address,
+        o.city,
+        o.pin,
+        ...(Array.isArray(o.tags) ? o.tags : [])
+      ])
+    : (outlets || []);
+
+  const smartRecommendations = recommendedProducts.length > 0
+    ? recommendedProducts
+    : [...(allProducts || [])]
+        .filter((p) => !outOfStockItems.includes(p.id))
+        .sort((a, b) => (Number(b.orderedQuantity ?? b.totalSold ?? 0) + Number(b.rating || 0)) - (Number(a.orderedQuantity ?? a.totalSold ?? 0) + Number(a.rating || 0)))
+        .slice(0, 4);
 
   const totalCartCount = (cartData || []).reduce((sum: number, item: any) => sum + item.qty, 0);
   const totalCartAmount = (cartData || []).reduce((sum: number, item: any) => sum + (item.price * item.qty), 0);
@@ -673,23 +877,60 @@ export default function Dashboard({ userRole = 'customer', onLogout, onSwitchRol
     setIsCartOpen(false);
     setActivePanel('orders'); // Jump directly to Order Tracking view
     setActiveTrackingOrder(confirmedOrder); // Immediately launch live GPS tracking map
+    const currentId = localStorage.getItem('userPhone') || '8763332962';
+    clearCartApi(currentId).catch(() => {});
+    fetchRecommendationsApi(currentId, selectedOutlet?.id || 'outlet-1').then((recs: any) => {
+      if (Array.isArray(recs) && recs.length > 0) setRecommendedProducts(recs);
+    }).catch(() => {});
+    fetchNotificationsApi(currentId).then((notifs: any) => {
+      if (Array.isArray(notifs)) setNotifications(notifs);
+    }).catch(() => {});
   };
 
-  const handleRateOrderSubmit = (orderId: string, ratingVal: number, feedback: string) => {
-    setPastOrders((prev: any[]) => (prev || []).map((o: any) => o.id === orderId ? { ...o, rating: ratingVal, feedback } : o));
+  const handleRateOrderSubmit = (orderId: string, ratingVal: number, feedback: string, deliveryRating = ratingVal, tags: string[] = []) => {
+    setPastOrders((prev: any[]) => (prev || []).map((o: any) => o.id === orderId ? { ...o, rating: ratingVal, deliveryRating, feedback, ratingTags: tags } : o));
     setRatingOrder(null);
 
     // Sync rating with backend MongoDB
-    rateOrderApi(orderId, ratingVal, feedback).catch(() => {});
+    rateOrderApi(orderId, ratingVal, feedback, deliveryRating, tags).then(() => {
+      if (userRole === 'admin') {
+        fetchAdminRatingsApi().then((r: any) => {
+          if (r?.success && Array.isArray(r.ratings)) setAdminRatings(r.ratings);
+        }).catch(() => {});
+      }
+    }).catch(() => {});
 
     alert('Thank you for your valuable feedback! 5 Partner Reward Points credited.');
     handleEarnRewardPoints(5);
   };
 
   // Analytics for Admin
-  const totalRevenue = (pastOrders || []).filter(o => o.statusIndex !== -1).reduce((sum, o) => sum + (o.total || 0), 0);
+  const totalRevenue = (pastOrders || []).filter(o => o.statusIndex !== -1).reduce((sum, o) => sum + (Number(o.grandTotal ?? o.total) || 0), 0);
   const activeOrdersCount = (pastOrders || []).filter(o => o.statusIndex >= 0 && o.statusIndex < 4).length;
-  const deliveredOrdersCount = (pastOrders || []).filter(o => o.statusIndex === 4).length;
+  const deliveredOrdersList = (pastOrders || []).filter(o => o.statusIndex === 4 || o.status === 'Delivered');
+  const deliveredOrdersCount = deliveredOrdersList.length;
+  const onTimeDeliveriesCount = deliveredOrdersList.filter(o => o.deliveryTimeliness !== 'Delayed').length;
+  const delayedDeliveriesCount = deliveredOrdersList.filter(o => o.deliveryTimeliness === 'Delayed').length;
+  const lowStockInventory = (allProducts || []).filter(item => {
+    const qty = typeof item.stockQuantity === 'number' ? item.stockQuantity : 100;
+    const thresh = typeof item.lowStockThreshold === 'number' ? item.lowStockThreshold : 10;
+    return item.isAvailable === false || qty <= thresh;
+  });
+  const totalOrderedUnits = (allProducts || []).reduce((sum, item) => sum + (Number(item.orderedQuantity ?? item.totalSold) || 0), 0);
+  const displayedRatings = adminRatings.length > 0
+    ? adminRatings
+    : (pastOrders || []).filter(o => typeof o.rating === 'number' && o.rating > 0).map(o => ({
+        orderId: o.id,
+        customerName: o.customerName || 'Customer',
+        items: o.items || '',
+        rating: o.rating,
+        deliveryRating: o.deliveryRating || o.rating,
+        feedback: o.feedback || '',
+        tags: o.ratingTags || []
+      }));
+  const averageAdminRating = displayedRatings.length > 0
+    ? (displayedRatings.reduce((s: number, r: any) => s + Number(r.rating || 0), 0) / displayedRatings.length).toFixed(1)
+    : '5.0';
 
   return (
     <div className="font-sans h-screen flex flex-col justify-between overflow-hidden selection:bg-orange-500 selection:text-white" style={{ backgroundColor: '#f2c983' }}>
@@ -842,16 +1083,22 @@ export default function Dashboard({ userRole = 'customer', onLogout, onSwitchRol
           {/* HEADER (MOBILE, TABLET & DESKTOP) */}
           <header className="sticky top-0 z-30 bg-white/95 backdrop-blur-md shadow-xs border-b px-3 sm:px-8 h-16 sm:h-20 flex items-center justify-between gap-2 sm:gap-3 shrink-0" style={{ borderColor: '#BBAB47' }}>
             
-            {/* Left: Brand title & Location */}
+            {/* Left: Brand title & Outlet/Location */}
             <div onClick={() => setIsLocationOpen(true)} className="flex flex-col cursor-pointer group shrink-0">
               <div className="flex items-center space-x-1.5 sm:space-x-2">
                 <div className="sm:hidden w-7 h-7 rounded-lg flex items-center justify-center text-white font-black text-xs shadow-xs" style={{ backgroundColor: '#c2b767' }}>SS</div>
-                <h1 className="text-base sm:text-2xl font-black tracking-tight uppercase leading-none" style={{ color: '#c2b767', fontFamily: 'Georgia, serif' }}>SAHOO SWEETS</h1>
-                <span className="hidden md:inline-block px-2 py-0.5 text-[9px] font-black rounded-md uppercase tracking-wider" style={{ backgroundColor: '#f2c983', color: '#c2b767' }}>Sweets & Snacks Hub</span>
+                <h1 className="text-base sm:text-2xl font-black tracking-tight uppercase leading-none" style={{ color: '#c2b767', fontFamily: 'Georgia, serif' }}>
+                  {selectedOutlet?.name || 'SAHOO SWEETS'}
+                </h1>
+                <span className="hidden md:inline-block px-2 py-0.5 text-[9px] font-black rounded-md uppercase tracking-wider" style={{ backgroundColor: '#f2c983', color: '#c2b767' }}>
+                  {(outlets || []).length > 1 ? `${outlets.length} Branches` : 'Sweets & Snacks Hub'}
+                </span>
               </div>
               <div className="flex items-center text-[11px] sm:text-xs font-semibold text-gray-600 transition mt-0.5 sm:mt-1">
                 <MapPin className="w-3 h-3 sm:w-3.5 sm:h-3.5 mr-1 shrink-0 text-amber-700" />
-                <span className="font-bold text-gray-900 truncate max-w-[140px] sm:max-w-xs">{currentHeaderAddressString}</span>
+                <span className="font-bold text-gray-900 truncate max-w-[140px] sm:max-w-xs">
+                  {selectedOutlet?.address || currentHeaderAddressString}
+                </span>
                 <ChevronDown className="w-3 h-3 sm:w-3.5 sm:h-3.5 ml-1 shrink-0 text-gray-400" />
               </div>
             </div>
@@ -925,6 +1172,52 @@ export default function Dashboard({ userRole = 'customer', onLogout, onSwitchRol
                   <span className="text-[10px] bg-white/20 px-1 rounded">#{activeOrder.id}</span>
                 </button>
               )}
+
+              {/* In-App Notifications Bell */}
+              <div className="relative">
+                <button
+                  type="button"
+                  onClick={() => setIsNotifOpen(!isNotifOpen)}
+                  className="relative p-2 rounded-xl bg-gray-100 hover:bg-amber-50 text-gray-700 transition cursor-pointer"
+                  title="Order Notifications"
+                >
+                  <Bell className="w-4 h-4" />
+                  {notifications.filter((n: any) => !n.isRead).length > 0 && (
+                    <span className="absolute -top-1 -right-1 w-4 h-4 bg-orange-600 text-white text-[9px] font-black rounded-full flex items-center justify-center">
+                      {notifications.filter((n: any) => !n.isRead).length}
+                    </span>
+                  )}
+                </button>
+                {isNotifOpen && (
+                  <div className="absolute right-0 mt-2 w-72 sm:w-80 bg-white rounded-2xl shadow-2xl border border-amber-200 p-3 z-50 space-y-2">
+                    <div className="flex items-center justify-between border-b pb-2">
+                      <span className="text-xs font-black text-gray-900 uppercase">Notifications</span>
+                      <button type="button" onClick={() => setIsNotifOpen(false)} className="text-gray-400 hover:text-gray-700 cursor-pointer">
+                        <X className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                    {notifications.length === 0 ? (
+                      <p className="text-[11px] text-gray-500 py-4 text-center">No order notifications yet.</p>
+                    ) : (
+                      <div className="max-h-60 overflow-y-auto space-y-2">
+                        {notifications.slice(0, 8).map((n: any) => (
+                          <div
+                            key={n.id}
+                            onClick={() => {
+                              setNotifications((prev) => prev.map((x) => x.id === n.id ? { ...x, isRead: true } : x));
+                              markNotificationReadApi(n.id).catch(() => {});
+                            }}
+                            className={`p-2.5 rounded-xl border text-left cursor-pointer ${n.isRead ? 'bg-gray-50 border-gray-200' : 'bg-amber-50 border-amber-300'}`}
+                          >
+                            <p className="text-xs font-black text-gray-900">{n.title}</p>
+                            <p className="text-[11px] text-gray-600 mt-0.5 leading-snug">{n.message}</p>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
 
               {/* Favorites shortcut */}
               <button onClick={() => { setActivePanel('dashboard'); setCurrentFilter('favorites'); }} className="hidden sm:flex items-center space-x-1.5 px-3 py-2 rounded-xl bg-rose-50 text-rose-600 transition cursor-pointer">
@@ -1001,65 +1294,168 @@ export default function Dashboard({ userRole = 'customer', onLogout, onSwitchRol
                   </div>
                 </div>
 
-                {/* Metrics Cards */}
-                <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4">
+                {/* Low Stock Warning Banner */}
+                {lowStockInventory.length > 0 && (
+                  <div className="p-4 rounded-2xl bg-rose-50 border-2 border-rose-300 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                    <div className="flex items-start space-x-2.5">
+                      <AlertTriangle className="w-5 h-5 text-rose-600 shrink-0 mt-0.5" />
+                      <div>
+                        <h4 className="text-xs font-black uppercase text-rose-900">
+                          Low Stock Warning ({lowStockInventory.length} item{lowStockInventory.length > 1 ? 's' : ''} below threshold)
+                        </h4>
+                        <p className="text-[11px] text-rose-800 mt-0.5">
+                          {lowStockInventory.slice(0, 5).map((i: any) => `${i.name} (${i.stockQuantity ?? 0} ${i.unit || 'pcs'})`).join(' • ')}
+                          {lowStockInventory.length > 5 ? ` +${lowStockInventory.length - 5} more` : ''}
+                        </p>
+                      </div>
+                    </div>
+                    <span className="text-[10px] font-black uppercase bg-rose-600 text-white px-3 py-1 rounded-full shrink-0 self-start sm:self-center">
+                      Restock Recommended
+                    </span>
+                  </div>
+                )}
+
+                {/* Metrics Cards (Revenue, Live, Timeliness, Stock, Ordered Qty, Avg Rating) */}
+                <div className="grid grid-cols-2 lg:grid-cols-3 gap-3 sm:gap-4">
                   <div className="p-4 sm:p-5 bg-white rounded-2xl border border-gray-200 shadow-xs">
                     <p className="text-[10px] font-black uppercase text-gray-400 tracking-wider">Total Store Revenue</p>
                     <h3 className="text-xl sm:text-2xl font-black text-emerald-700 mt-1">₹{totalRevenue.toLocaleString()}</h3>
                     <p className="text-[10px] text-gray-500 mt-0.5">From all non-cancelled orders</p>
                   </div>
                   <div className="p-4 sm:p-5 bg-white rounded-2xl border border-gray-200 shadow-xs">
-                    <p className="text-[10px] font-black uppercase text-gray-400 tracking-wider">Active Live Deliveries</p>
-                    <h3 className="text-xl sm:text-2xl font-black text-orange-600 mt-1">{activeOrdersCount}</h3>
-                    <p className="text-[10px] text-gray-500 mt-0.5">Currently on kitchen / road</p>
+                    <p className="text-[10px] font-black uppercase text-gray-400 tracking-wider">Active / Ordered Units</p>
+                    <h3 className="text-xl sm:text-2xl font-black text-orange-600 mt-1">{activeOrdersCount} Live • {totalOrderedUnits} Sold</h3>
+                    <p className="text-[10px] text-gray-500 mt-0.5">Kitchen queue & total ordered qty</p>
                   </div>
                   <div className="p-4 sm:p-5 bg-white rounded-2xl border border-gray-200 shadow-xs">
-                    <p className="text-[10px] font-black uppercase text-gray-400 tracking-wider">Completed Orders</p>
-                    <h3 className="text-xl sm:text-2xl font-black text-gray-900 mt-1">{deliveredOrdersCount}</h3>
-                    <p className="text-[10px] text-gray-500 mt-0.5">Delivered to customers</p>
+                    <p className="text-[10px] font-black uppercase text-gray-400 tracking-wider">Delivery Timeliness</p>
+                    <h3 className="text-xl sm:text-2xl font-black text-gray-900 mt-1">{deliveredOrdersCount} Delivered</h3>
+                    <p className="text-[10px] text-emerald-700 font-bold mt-0.5">
+                      On Time: {onTimeDeliveriesCount} • <span className="text-rose-600">Delayed: {delayedDeliveriesCount}</span>
+                    </p>
                   </div>
                   <div className="p-4 sm:p-5 bg-white rounded-2xl border border-gray-200 shadow-xs">
-                    <p className="text-[10px] font-black uppercase text-gray-400 tracking-wider">Out of Stock Items</p>
-                    <h3 className="text-xl sm:text-2xl font-black text-rose-600 mt-1">{(outOfStockItems || []).length}</h3>
-                    <p className="text-[10px] text-gray-500 mt-0.5">Temporarily unavailable</p>
+                    <p className="text-[10px] font-black uppercase text-gray-400 tracking-wider">Low / Out of Stock Alerts</p>
+                    <h3 className="text-xl sm:text-2xl font-black text-rose-600 mt-1">{lowStockInventory.length} Items</h3>
+                    <p className="text-[10px] text-gray-500 mt-0.5">At or below low-stock threshold</p>
+                  </div>
+                  <div className="p-4 sm:p-5 bg-white rounded-2xl border border-gray-200 shadow-xs">
+                    <p className="text-[10px] font-black uppercase text-gray-400 tracking-wider">Active Store Outlets</p>
+                    <h3 className="text-xl sm:text-2xl font-black text-gray-900 mt-1">{(outlets || []).length} Branch{(outlets || []).length > 1 ? 'es' : ''}</h3>
+                    <p className="text-[10px] text-gray-500 mt-0.5 truncate">{selectedOutlet?.address}</p>
+                  </div>
+                  <div className="p-4 sm:p-5 bg-white rounded-2xl border border-gray-200 shadow-xs">
+                    <p className="text-[10px] font-black uppercase text-gray-400 tracking-wider">Customer Order Rating</p>
+                    <h3 className="text-xl sm:text-2xl font-black text-amber-600 mt-1">★ {averageAdminRating} / 5.0</h3>
+                    <p className="text-[10px] text-gray-500 mt-0.5">From {displayedRatings.length} order review{displayedRatings.length === 1 ? '' : 's'}</p>
                   </div>
                 </div>
 
-                {/* Orders Management Table */}
+                {/* Multi-Outlet / Branches Manager */}
                 <div className="bg-white rounded-3xl p-5 sm:p-7 border border-gray-200 shadow-sm space-y-4">
                   <div className="flex items-center justify-between border-b pb-3">
                     <div>
-                      <h3 className="text-base font-black text-gray-900 uppercase tracking-tight">Live Orders Manager</h3>
-                      <p className="text-xs text-gray-500">Update delivery stages live or cancel customer orders</p>
+                      <h3 className="text-base font-black text-gray-900 uppercase tracking-tight">Outlets & Store Branches</h3>
+                      <p className="text-xs text-gray-500">Manage Sahoo Sweets locations and UPI counter configs</p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setShowAddOutletForm(!showAddOutletForm)}
+                      className="px-3 py-1.5 bg-black hover:bg-gray-800 text-amber-400 text-xs font-black rounded-xl cursor-pointer"
+                    >
+                      {showAddOutletForm ? 'Close' : '+ Add Branch'}
+                    </button>
+                  </div>
+
+                  {showAddOutletForm && (
+                    <form onSubmit={handleCreateOutletSubmit} className="p-4 bg-amber-50/70 border border-amber-300 rounded-2xl grid grid-cols-1 sm:grid-cols-3 gap-3">
+                      <input type="text" required placeholder="Branch Name (e.g. Sahoo Sweets Puri Town)" value={newOutletName} onChange={e => setNewOutletName(e.target.value)} className="px-3 py-2 border border-amber-300 rounded-xl text-xs font-bold bg-white" />
+                      <input type="text" required placeholder="Area / Landmark" value={newOutletArea} onChange={e => setNewOutletArea(e.target.value)} className="px-3 py-2 border border-amber-300 rounded-xl text-xs font-bold bg-white" />
+                      <input type="text" required placeholder="Full Address" value={newOutletAddress} onChange={e => setNewOutletAddress(e.target.value)} className="px-3 py-2 border border-amber-300 rounded-xl text-xs font-bold bg-white" />
+                      <input type="text" placeholder="City" value={newOutletCity} onChange={e => setNewOutletCity(e.target.value)} className="px-3 py-2 border border-amber-300 rounded-xl text-xs font-bold bg-white" />
+                      <input type="text" placeholder="PIN Code" value={newOutletPin} onChange={e => setNewOutletPin(e.target.value)} className="px-3 py-2 border border-amber-300 rounded-xl text-xs font-bold bg-white" />
+                      <button type="submit" className="px-4 py-2 bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-black rounded-xl cursor-pointer">
+                        Save Outlet Branch
+                      </button>
+                    </form>
+                  )}
+
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                    {(outlets || []).map((out: any) => (
+                      <div key={out.id} className="p-3.5 rounded-2xl border bg-gray-50 border-gray-200 flex items-center justify-between gap-3">
+                        <div className="space-y-0.5 overflow-hidden">
+                          <div className="flex items-center space-x-2">
+                            <Store className="w-4 h-4 text-orange-600 shrink-0" />
+                            <h4 className="text-xs font-black text-gray-900 truncate">{out.name}</h4>
+                            {out.isPrimary && <span className="text-[9px] font-black bg-amber-100 text-amber-900 px-1.5 py-0.5 rounded">PRIMARY</span>}
+                          </div>
+                          <p className="text-[11px] text-gray-600 truncate">{out.address}</p>
+                          <p className="text-[10px] text-gray-500 font-mono">📞 {out.phone} • UPI: {out.upiId || 'paytmqr5o31tt@ptys'}</p>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => handleSelectOutlet(out)}
+                          className={`px-2.5 py-1 rounded-lg text-[10px] font-black cursor-pointer shrink-0 ${selectedOutlet?.id === out.id ? 'bg-emerald-600 text-white' : 'bg-white border border-gray-300 text-gray-700'}`}
+                        >
+                          {selectedOutlet?.id === out.id ? 'Active' : 'Select'}
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+
+                {/* Orders Management Table with Full Tracking & Timeliness */}
+                <div className="bg-white rounded-3xl p-5 sm:p-7 border border-gray-200 shadow-sm space-y-4">
+                  <div className="flex items-center justify-between border-b pb-3">
+                    <div>
+                      <h3 className="text-base font-black text-gray-900 uppercase tracking-tight">Live Orders & Delivery Timeliness</h3>
+                      <p className="text-xs text-gray-500">Track fulfillment, ETA vs Delivered Time (On Time / Delayed), and update statuses</p>
                     </div>
                     <span className="text-xs font-black bg-orange-100 text-orange-800 px-2.5 py-1 rounded-lg">
-                      {(pastOrders || []).length} Orders in Database
+                      {(pastOrders || []).length} Orders
                     </span>
                   </div>
 
                   <div className="space-y-3">
                     {(pastOrders || []).map((ord: any) => {
                       const curStep = typeof ord.statusIndex === 'number' ? ord.statusIndex : 0;
-                      const isDelivered = curStep === 4;
-                      const isCancelled = curStep === -1;
+                      const isDelivered = curStep === 4 || ord.status === 'Delivered';
+                      const isCancelled = curStep === -1 || ord.status === 'Cancelled';
+                      const etaDate = ord.estimatedDeliveryTime ? new Date(ord.estimatedDeliveryTime) : null;
+                      const deliveredDate = ord.deliveredAt ? new Date(ord.deliveredAt) : null;
+                      const isOverdueNow = !isDelivered && !isCancelled && etaDate && Date.now() > etaDate.getTime();
+                      const timelinessLabel = isCancelled
+                        ? 'Cancelled'
+                        : isDelivered
+                          ? (ord.deliveryTimeliness === 'Delayed' ? `Delivered • Delayed (+${ord.delayMinutes || 0}m)` : 'Delivered • On Time ✓')
+                          : (isOverdueNow ? 'Not Delivered • Overdue' : 'Not Delivered • In Progress');
 
                       return (
                         <div key={ord.id} className="p-4 rounded-2xl border bg-gray-50/70 border-gray-200 flex flex-col md:flex-row items-start md:items-center justify-between gap-4">
-                          <div className="space-y-1">
-                            <div className="flex items-center space-x-2">
+                          <div className="space-y-1.5 flex-1">
+                            <div className="flex flex-wrap items-center gap-1.5">
                               <span className="text-xs font-black text-gray-900">#{ord.id}</span>
+                              <span className="text-[10px] font-black bg-gray-900 text-amber-400 px-2 py-0.5 rounded">
+                                {ord.orderFulfillmentType || 'Delivery'} • {ord.orderTimingType || 'Now'}
+                              </span>
                               <span className={`text-[10px] font-black uppercase px-2 py-0.5 rounded ${
-                                isDelivered ? 'bg-emerald-100 text-emerald-800' :
                                 isCancelled ? 'bg-rose-100 text-rose-800' :
+                                isDelivered ? (ord.deliveryTimeliness === 'Delayed' ? 'bg-amber-100 text-amber-900' : 'bg-emerald-100 text-emerald-800') :
+                                isOverdueNow ? 'bg-rose-100 text-rose-800' :
                                 'bg-orange-100 text-orange-800'
                               }`}>
-                                {isCancelled ? 'Cancelled' : isDelivered ? 'Delivered' : `Stage ${curStep + 1}: ${ord.steps?.[curStep] || 'Processing'}`}
+                                {timelinessLabel}
                               </span>
+                              {ord.rating && (
+                                <span className="text-[10px] font-black bg-amber-100 text-amber-900 px-2 py-0.5 rounded">
+                                  ★ {ord.rating}/5
+                                </span>
+                              )}
                               <span className="text-[10px] text-gray-400">{ord.date}</span>
                             </div>
                             <p className="text-xs font-extrabold text-gray-800">{ord.items}</p>
                             <p className="text-[11px] text-gray-600 font-semibold">
-                              👤 {ord.deliveryDetails?.recipientName || ord.customerName || 'Customer'} ({ord.deliveryDetails?.contactPhone || ord.customerPhone || 'N/A'})
+                              👤 {ord.deliveryDetails?.recipientName || ord.customerName || 'Customer'} ({ord.deliveryDetails?.contactPhone || ord.customerPhone || 'N/A'}) • 🏪 {ord.outletName || 'Sahoo Sweets'}
                             </p>
                             <p className="text-[11px] text-gray-500">
                               📍 {ord.address} • 💳 {ord.payment}
@@ -1069,36 +1465,38 @@ export default function Dashboard({ userRole = 'customer', onLogout, onSwitchRol
                                 </span>
                               )}
                             </p>
+                            <p className="text-[10px] text-gray-500">
+                              ⏱ ETA: {etaDate ? etaDate.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : '25 mins'}
+                              {ord.scheduledSlotLabel ? ` (${ord.scheduledSlotLabel})` : ''}
+                              {deliveredDate ? ` • Delivered at: ${deliveredDate.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}` : ''}
+                            </p>
                           </div>
 
                           <div className="flex flex-wrap items-center gap-2 self-end md:self-center">
-                            <span className="text-sm font-black text-gray-900 mr-2">₹{ord.total}</span>
+                            <span className="text-sm font-black text-gray-900 mr-1">₹{ord.grandTotal ?? ord.total}</span>
 
-                            {/* Stage Selector */}
                             <select
                               value={curStep}
-                              onChange={e => handleUpdateOrderStatus(ord.id, parseInt(e.target.value))}
+                              onChange={e => handleUpdateOrderStatus(ord.id, parseInt(e.target.value, 10))}
                               className="px-2.5 py-1.5 bg-white border border-gray-300 rounded-xl text-xs font-bold text-gray-800 focus:outline-none"
                             >
-                              <option value={0}>0: Order Confirmed</option>
-                              <option value={1}>1: Placed</option>
-                              <option value={2}>2: Shipped/Preparing</option>
-                              <option value={3}>3: Out for Delivery</option>
-                              <option value={4}>4: Delivered</option>
-                              <option value={-1}>-1: Cancelled</option>
+                              <option value={0}>Confirmed</option>
+                              <option value={1}>Placed</option>
+                              <option value={2}>Preparing</option>
+                              <option value={3}>{ord.orderFulfillmentType === 'Pickup' ? 'Ready for Pickup' : 'Out for Delivery'}</option>
+                              <option value={4}>Delivered</option>
+                              <option value={-1}>Cancelled</option>
                             </select>
 
-                            {/* Quick advance */}
                             {!isDelivered && !isCancelled && (
                               <button
-                                onClick={() => handleUpdateOrderStatus(ord.id, Math.min(4, curStep + 1))}
-                                className="px-3 py-1.5 bg-orange-500 hover:bg-orange-600 text-white font-black text-xs rounded-xl shadow-xs transition cursor-pointer"
+                                onClick={() => handleUpdateOrderStatus(ord.id, 4)}
+                                className="px-3 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white font-black text-xs rounded-xl shadow-xs transition cursor-pointer"
                               >
-                                Advance ➔
+                                Mark Delivered ✓
                               </button>
                             )}
 
-                            {/* Cancel Button */}
                             {!isCancelled && (
                               <button
                                 onClick={() => cancelOrder(ord.id)}
@@ -1114,12 +1512,12 @@ export default function Dashboard({ userRole = 'customer', onLogout, onSwitchRol
                   </div>
                 </div>
 
-                {/* Kitchen Inventory & Persistent MongoDB Stock Controller */}
+                {/* Kitchen Inventory & Stock vs Ordered Quantities Controller */}
                 <div className="bg-white rounded-3xl p-5 sm:p-7 border border-gray-200 shadow-sm space-y-4">
                   <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b pb-3">
                     <div>
-                      <h3 className="text-base font-black text-gray-900 uppercase tracking-tight">Kitchen Inventory & Stock Controller</h3>
-                      <p className="text-xs text-gray-500">Manage live stock quantities, low-stock alerts, and availability in MongoDB</p>
+                      <h3 className="text-base font-black text-gray-900 uppercase tracking-tight">Inventory: Stock vs Ordered Quantities</h3>
+                      <p className="text-xs text-gray-500">Monitor stockQuantity, orderedQuantity, and lowStockThreshold warnings in MongoDB</p>
                     </div>
                     <div className="flex items-center space-x-2">
                       <span className="text-xs font-black text-gray-600 bg-gray-100 px-2.5 py-1 rounded-lg">
@@ -1151,8 +1549,9 @@ export default function Dashboard({ userRole = 'customer', onLogout, onSwitchRol
                       <input type="text" placeholder="Variant (e.g. 1 Kg, 1 Pc)" value={newItemVariant} onChange={e => setNewItemVariant(e.target.value)} className="px-3 py-2 border border-amber-300 rounded-xl text-xs font-bold bg-white" />
                       <input type="number" min="1" required placeholder="Unit Price (₹)" value={newItemPrice} onChange={e => setNewItemPrice(e.target.value)} className="px-3 py-2 border border-amber-300 rounded-xl text-xs font-bold bg-white" />
                       <input type="number" min="0" required placeholder="Initial Stock Qty" value={newItemStock} onChange={e => setNewItemStock(e.target.value)} className="px-3 py-2 border border-amber-300 rounded-xl text-xs font-bold bg-white" />
+                      <input type="number" min="0" required placeholder="Low Stock Threshold (e.g. 10)" value={newItemLowThreshold} onChange={e => setNewItemLowThreshold(e.target.value)} className="px-3 py-2 border border-amber-300 rounded-xl text-xs font-bold bg-white" />
                       <input type="text" placeholder="Unit (pcs, kg, plate)" value={newItemUnit} onChange={e => setNewItemUnit(e.target.value)} className="px-3 py-2 border border-amber-300 rounded-xl text-xs font-bold bg-white" />
-                      <input type="text" placeholder="Short description (optional)" value={newItemDesc} onChange={e => setNewItemDesc(e.target.value)} className="sm:col-span-2 px-3 py-2 border border-amber-300 rounded-xl text-xs font-bold bg-white" />
+                      <input type="text" placeholder="Short description (optional)" value={newItemDesc} onChange={e => setNewItemDesc(e.target.value)} className="px-3 py-2 border border-amber-300 rounded-xl text-xs font-bold bg-white" />
                       <button type="submit" className="px-4 py-2 bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-black rounded-xl cursor-pointer">
                         Save Item to MongoDB
                       </button>
@@ -1162,45 +1561,52 @@ export default function Dashboard({ userRole = 'customer', onLogout, onSwitchRol
                   <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
                     {allProducts.map(item => {
                       const stockQty = typeof item.stockQuantity === 'number' ? item.stockQuantity : 100;
-                      const threshold = typeof item.lowStockThreshold === 'number' ? item.lowStockThreshold : 15;
+                      const threshold = typeof item.lowStockThreshold === 'number' ? item.lowStockThreshold : 10;
+                      const orderedQty = Number(item.orderedQuantity ?? item.totalSold ?? 0);
                       const isLow = stockQty > 0 && stockQty <= threshold;
                       const isOut = (outOfStockItems || []).includes(item.id) || stockQty <= 0;
                       const draftVal = stockDrafts[item.id] ?? String(stockQty);
+                      const draftThresh = thresholdDrafts[item.id] ?? String(threshold);
 
                       return (
-                        <div key={item.id} className={`p-3 rounded-2xl border space-y-2.5 transition ${isOut ? 'bg-rose-50/40 border-rose-200' : isLow ? 'bg-amber-50/60 border-amber-300' : 'bg-gray-50 border-gray-200'}`}>
+                        <div key={item.id} className={`p-3 rounded-2xl border space-y-2.5 transition ${isOut ? 'bg-rose-50/40 border-rose-300' : isLow ? 'bg-amber-50/70 border-amber-300' : 'bg-gray-50 border-gray-200'}`}>
                           <div className="flex items-center justify-between gap-2">
                             <div className="flex items-center space-x-2.5 overflow-hidden">
                               <img src={item.img} alt={item.name} className="w-10 h-10 rounded-xl object-cover shrink-0" />
                               <div className="overflow-hidden">
                                 <h4 className="text-xs font-black text-gray-900 truncate">{item.name}</h4>
-                                <p className="text-[10px] text-gray-500">
-                                  Sold: <strong>{item.totalSold || 0}</strong> • {isLow ? <span className="text-amber-700 font-black">Low Stock!</span> : item.unit || 'pcs'}
+                                <p className="text-[10px] text-gray-600">
+                                  Stock: <strong>{stockQty} {item.unit || 'pcs'}</strong> • Ordered: <strong>{orderedQty}</strong>
                                 </p>
                               </div>
                             </div>
                             <button
                               onClick={() => toggleItemStock(item.id)}
-                              className={`px-2.5 py-1 rounded-xl text-[10px] font-black transition cursor-pointer shrink-0 ${
-                                isOut 
-                                  ? 'bg-rose-600 text-white shadow-xs' 
-                                  : 'bg-emerald-600 text-white shadow-xs'
+                              className={`px-2 py-1 rounded-xl text-[10px] font-black transition cursor-pointer shrink-0 ${
+                                isOut ? 'bg-rose-600 text-white' : isLow ? 'bg-amber-500 text-black' : 'bg-emerald-600 text-white'
                               }`}
                             >
-                              {isOut ? '🔴 Out' : '🟢 Active'}
+                              {isOut ? '🔴 Out' : isLow ? '⚠️ Low' : '🟢 Active'}
                             </button>
                           </div>
 
                           <div className="flex items-center space-x-1.5 pt-1 border-t border-gray-200/70">
-                            <span className="text-[10px] font-bold text-gray-600">Stock:</span>
+                            <span className="text-[10px] font-bold text-gray-600">Qty:</span>
                             <input
                               type="number"
                               min={0}
                               value={draftVal}
                               onChange={e => setStockDrafts(prev => ({ ...prev, [item.id]: e.target.value }))}
-                              className="w-16 px-2 py-1 border border-gray-300 rounded-lg text-xs font-black bg-white text-center"
+                              className="w-14 px-1.5 py-1 border border-gray-300 rounded-lg text-xs font-black bg-white text-center"
                             />
-                            <span className="text-[10px] text-gray-500 font-bold">{item.unit || 'pcs'}</span>
+                            <span className="text-[10px] font-bold text-gray-500">Min:</span>
+                            <input
+                              type="number"
+                              min={0}
+                              value={draftThresh}
+                              onChange={e => setThresholdDrafts(prev => ({ ...prev, [item.id]: e.target.value }))}
+                              className="w-12 px-1.5 py-1 border border-gray-300 rounded-lg text-xs font-bold bg-white text-center"
+                            />
                             <button
                               type="button"
                               onClick={() => handleSaveItemStock(item)}
@@ -1213,6 +1619,41 @@ export default function Dashboard({ userRole = 'customer', onLogout, onSwitchRol
                       );
                     })}
                   </div>
+                </div>
+
+                {/* Order Ratings & Customer Reviews Panel */}
+                <div className="bg-white rounded-3xl p-5 sm:p-7 border border-gray-200 shadow-sm space-y-4">
+                  <div className="flex items-center justify-between border-b pb-3">
+                    <div>
+                      <h3 className="text-base font-black text-gray-900 uppercase tracking-tight">Customer Order Ratings & Reviews</h3>
+                      <p className="text-xs text-gray-500">Average Score: ★ {averageAdminRating} / 5.0 across {displayedRatings.length} reviews</p>
+                    </div>
+                  </div>
+                  {displayedRatings.length === 0 ? (
+                    <p className="text-xs text-gray-500 py-4 text-center">No customer ratings submitted yet.</p>
+                  ) : (
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                      {displayedRatings.map((rev: any, rIdx: number) => (
+                        <div key={rev.orderId || rIdx} className="p-3.5 rounded-2xl border border-amber-200 bg-amber-50/40 space-y-1.5">
+                          <div className="flex items-center justify-between">
+                            <span className="text-xs font-black text-gray-900">#{rev.orderId} • {rev.customerName || 'Customer'}</span>
+                            <span className="text-xs font-black bg-amber-200 text-amber-950 px-2 py-0.5 rounded-lg">
+                              ★ {rev.rating}/5 {rev.deliveryRating ? `(Valet ★${rev.deliveryRating})` : ''}
+                            </span>
+                          </div>
+                          <p className="text-[11px] font-bold text-gray-700">{rev.items}</p>
+                          {rev.feedback && <p className="text-xs text-gray-600 italic">"{rev.feedback}"</p>}
+                          {Array.isArray(rev.tags) && rev.tags.length > 0 && (
+                            <div className="flex flex-wrap gap-1 pt-0.5">
+                              {rev.tags.map((t: string) => (
+                                <span key={t} className="text-[9px] font-bold bg-white border border-amber-300 px-1.5 py-0.5 rounded text-amber-900">{t}</span>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  )}
                 </div>
               </div>
             )}
@@ -1248,6 +1689,51 @@ export default function Dashboard({ userRole = 'customer', onLogout, onSwitchRol
 
                     <div className="w-full lg:w-1/2 rounded-3xl overflow-hidden shadow-xl border-4 border-white">
                       <img src="https://images.unsplash.com/photo-1601050690597-df0568f70950?w=800&auto=format&fit=crop&q=80" alt="Odisha Sweets & Thali" className="w-full h-48 sm:h-64 object-cover hover:scale-105 transition duration-500" />
+                    </div>
+                  </section>
+                )}
+
+                {/* Recommended Sweets Section */}
+                {currentFilter !== 'favorites' && !searchTerm && smartRecommendations.length > 0 && (
+                  <section>
+                    <div className="flex items-center justify-between mb-3 sm:mb-4">
+                      <div>
+                        <h2 className="text-lg sm:text-2xl font-black text-gray-900 tracking-tight flex items-center space-x-2">
+                          <span>Recommended Sweets For You</span>
+                          <span className="text-[10px] font-black uppercase bg-amber-100 text-amber-900 px-2 py-0.5 rounded-lg">Popular</span>
+                        </h2>
+                        <p className="text-xs font-medium" style={{ color: '#BBAB47' }}>
+                          Curated from customer favorites & your order history
+                        </p>
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4">
+                      {smartRecommendations.slice(0, 4).map((rec: any) => {
+                        const firstVariant = rec.variants?.[0] || { label: '1 Pc', price: 10 };
+                        return (
+                          <div
+                            key={`rec-${rec.id}`}
+                            onClick={() => setModalProduct(rec)}
+                            className="p-3 rounded-2xl bg-white border hover:shadow-lg transition cursor-pointer flex flex-col justify-between gap-2"
+                            style={{ borderColor: '#f2c983' }}
+                          >
+                            <div className="relative h-28 rounded-xl overflow-hidden bg-gray-100">
+                              <img src={rec.img} alt={rec.name} className="w-full h-full object-cover" />
+                              <span className="absolute top-2 left-2 bg-black/80 text-amber-400 text-[9px] font-black px-2 py-0.5 rounded-md">
+                                {rec.recommendationReason || 'Popular'}
+                              </span>
+                            </div>
+                            <div>
+                              <h4 className="text-xs font-black text-gray-900 truncate">{rec.name}</h4>
+                              <div className="flex items-center justify-between mt-1">
+                                <span className="text-xs font-black text-orange-600">₹{firstVariant.price}</span>
+                                <span className="text-[10px] font-bold text-gray-500">★ {rec.rating}</span>
+                              </div>
+                            </div>
+                          </div>
+                        );
+                      })}
                     </div>
                   </section>
                 )}
@@ -1538,7 +2024,7 @@ export default function Dashboard({ userRole = 'customer', onLogout, onSwitchRol
                             </div>
 
                             <div className="flex items-center space-x-1.5 sm:space-x-2">
-                              {!isDelivered && !isCancelled && (
+                                {!isDelivered && !isCancelled && (
                                 <button
                                   onClick={() => setActiveTrackingOrder(order)}
                                   className="px-3 py-1.5 bg-orange-500 hover:bg-orange-600 text-white font-black text-[11px] rounded-xl shadow-xs transition cursor-pointer flex items-center space-x-1"
@@ -1546,6 +2032,21 @@ export default function Dashboard({ userRole = 'customer', onLogout, onSwitchRol
                                   <span>🛵</span>
                                   <span>Track Live</span>
                                 </button>
+                              )}
+
+                              {isDelivered && !order.rating && (
+                                <button
+                                  onClick={() => setRatingOrder(order)}
+                                  className="px-3 py-1.5 bg-amber-400 hover:bg-amber-500 text-black font-black text-[11px] rounded-xl shadow-xs transition cursor-pointer"
+                                >
+                                  ★ Rate Order
+                                </button>
+                              )}
+
+                              {order.rating && (
+                                <span className="px-2.5 py-1 bg-amber-100 text-amber-900 font-black text-[11px] rounded-xl">
+                                  ★ {order.rating}/5 Rated
+                                </span>
                               )}
 
                               <button
@@ -1815,8 +2316,8 @@ export default function Dashboard({ userRole = 'customer', onLogout, onSwitchRol
                     <span className="text-[10px] font-black uppercase text-orange-600 bg-orange-50 px-2 py-0.5 rounded border border-orange-200">
                       Payment Ecosystem
                     </span>
-                    <h2 className="text-xl font-black text-gray-900 mt-1">Payment Modes & Saved Cards</h2>
-                    <p className="text-xs text-gray-500">Manage 1-click checkout with bank-grade 256-bit encryption</p>
+                    <h2 className="text-xl font-black text-gray-900 mt-1">Payment Modes & Sahoo Wallet</h2>
+                    <p className="text-xs text-gray-500">Pay cleanly via 5-Min Square UPI QR, UPI Apps, Sahoo Money Wallet, or COD</p>
                   </div>
                 </div>
 
@@ -1838,21 +2339,21 @@ export default function Dashboard({ userRole = 'customer', onLogout, onSwitchRol
 
                   <div className="p-3.5 rounded-2xl border bg-white flex items-center justify-between border-gray-200">
                     <div className="flex items-center space-x-3">
-                      <div className="w-9 h-9 rounded-xl bg-blue-50 text-blue-700 flex items-center justify-center font-black text-xs">GPay</div>
+                      <div className="w-9 h-9 rounded-xl bg-amber-50 text-amber-800 flex items-center justify-center font-black text-xs">QR</div>
                       <div>
-                        <h4 className="text-xs font-black text-gray-900">Google Pay (GPay)</h4>
-                        <p className="text-[10px] text-gray-500 font-mono">8763332962@oksbi</p>
+                        <h4 className="text-xs font-black text-gray-900">Sahoo Sweets UPI QR</h4>
+                        <p className="text-[10px] text-gray-500 font-mono">{selectedOutlet?.upiId || 'paytmqr5o31tt@ptys'}</p>
                       </div>
                     </div>
-                    <span className="text-xs font-bold text-emerald-600">Verified ✓</span>
+                    <span className="text-xs font-bold text-emerald-600">5-Min Live QR ✓</span>
                   </div>
 
                   <div className="p-3.5 rounded-2xl border bg-white flex items-center justify-between border-gray-200">
                     <div className="flex items-center space-x-3">
-                      <div className="w-9 h-9 rounded-xl bg-purple-50 text-purple-700 flex items-center justify-center font-black text-xs">PhonePe</div>
+                      <div className="w-9 h-9 rounded-xl bg-purple-50 text-purple-700 flex items-center justify-center font-black text-xs">UPI</div>
                       <div>
-                        <h4 className="text-xs font-black text-gray-900">PhonePe UPI</h4>
-                        <p className="text-[10px] text-gray-500 font-mono">8763332962@ybl</p>
+                        <h4 className="text-xs font-black text-gray-900">PhonePe / GPay / Paytm / BHIM</h4>
+                        <p className="text-[10px] text-gray-500 font-mono">paytmqr5o31tt@ptys</p>
                       </div>
                     </div>
                     <span className="text-xs font-bold text-emerald-600">Verified ✓</span>
@@ -2137,6 +2638,7 @@ export default function Dashboard({ userRole = 'customer', onLogout, onSwitchRol
         rewardPoints={rewardPoints}
         onDeductSahooMoney={handleDeductSahooMoney}
         onEarnRewardPoints={handleEarnRewardPoints}
+        selectedOutlet={selectedOutlet}
       />
 
       {/* 3. LIVE GPS DELIVERY TRACKING MODAL */}
@@ -2189,15 +2691,51 @@ export default function Dashboard({ userRole = 'customer', onLogout, onSwitchRol
         </div>
       )}
 
-      {/* 6. LOCATION PICKER MODAL */}
+      {/* 6. OUTLET & LOCATION PICKER MODAL (With Fuzzy Location Search) */}
       {isLocationOpen && (
         <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4">
           <div className="relative w-full max-w-md bg-white rounded-t-[32px] sm:rounded-[32px] overflow-hidden shadow-2xl p-6 text-center space-y-4">
-            <h3 className="text-lg font-extrabold text-gray-900">Select Delivery Address</h3>
-            <p className="text-xs text-gray-500">Choose where you want your sweets & snacks delivered in Puri.</p>
-            <div className="space-y-2 max-h-48 overflow-y-auto text-left">
+            <h3 className="text-lg font-extrabold text-gray-900">Select Store Outlet & Address</h3>
+
+            <div className="relative">
+              <input
+                type="text"
+                value={outletSearchTerm}
+                onChange={(e) => setOutletSearchTerm(e.target.value)}
+                placeholder="Search branch or area (e.g. Nagapur, Gop, Puri)..."
+                className="w-full pl-9 pr-3 py-2 rounded-xl border border-amber-300 text-xs font-bold bg-amber-50/40 focus:outline-none"
+              />
+              <Search className="w-3.5 h-3.5 text-amber-700 absolute left-3 top-2.5" />
+            </div>
+
+            <div className="space-y-1.5 text-left">
+              <p className="text-[10px] font-black uppercase text-gray-400">Available Outlets ({filteredOutlets.length})</p>
+              <div className="space-y-1.5 max-h-32 overflow-y-auto">
+                {filteredOutlets.map((out: any) => (
+                  <div
+                    key={out.id}
+                    onClick={() => {
+                      handleSelectOutlet(out);
+                      setIsLocationOpen(false);
+                    }}
+                    className={`p-2.5 rounded-xl border text-xs cursor-pointer transition flex items-center justify-between ${
+                      selectedOutlet?.id === out.id ? 'bg-orange-50 border-orange-500 text-orange-950 font-bold' : 'bg-gray-50 border-gray-200 hover:bg-gray-100'
+                    }`}
+                  >
+                    <div>
+                      <p className="font-black">🏪 {out.name}</p>
+                      <p className="text-[10px] text-gray-600">{out.address}</p>
+                    </div>
+                    {selectedOutlet?.id === out.id && <span className="text-[9px] font-black bg-orange-600 text-white px-2 py-0.5 rounded-full">ACTIVE</span>}
+                  </div>
+                ))}
+              </div>
+            </div>
+
+            <div className="space-y-1.5 max-h-36 overflow-y-auto text-left border-t pt-2">
+              <p className="text-[10px] font-black uppercase text-gray-400">Saved Delivery Addresses</p>
               {(addressList || []).map((addr: any) => (
-                <div key={addr.id} onClick={() => { setDefaultAddress(addr.id); setIsLocationOpen(false); }} className={`p-3 rounded-xl border text-xs font-bold cursor-pointer transition ${addr.isDefault ? 'bg-amber-50 border-orange-500 text-orange-900' : 'bg-gray-50 border-gray-200 hover:bg-gray-100 text-gray-700'}`}>
+                <div key={addr.id} onClick={() => { setDefaultAddress(addr.id); setIsLocationOpen(false); }} className={`p-2.5 rounded-xl border text-xs font-bold cursor-pointer transition ${addr.isDefault ? 'bg-amber-50 border-orange-500 text-orange-900' : 'bg-gray-50 border-gray-200 hover:bg-gray-100 text-gray-700'}`}>
                   <div className="flex justify-between">
                     <span>📍 {addr.address}, {addr.city} - {addr.pin}</span>
                     {addr.isDefault && <span className="text-[9px] font-black text-amber-800">DEFAULT</span>}
@@ -2205,8 +2743,8 @@ export default function Dashboard({ userRole = 'customer', onLogout, onSwitchRol
                 </div>
               ))}
             </div>
-            <div className="pt-2">
-              <button onClick={() => { setIsLocationOpen(false); setActivePanel('address'); }} className="w-full py-3 text-white rounded-2xl text-xs font-black shadow cursor-pointer" style={{ backgroundColor: '#c2b767' }}>
+            <div className="pt-1">
+              <button onClick={() => { setIsLocationOpen(false); setActivePanel('address'); }} className="w-full py-2.5 text-white rounded-2xl text-xs font-black shadow cursor-pointer" style={{ backgroundColor: '#c2b767' }}>
                 + Add / Manage Addresses
               </button>
               <button onClick={() => setIsLocationOpen(false)} className="w-full py-2 text-gray-600 text-xs font-bold hover:bg-gray-100 rounded-2xl cursor-pointer mt-1">Close</button>

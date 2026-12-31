@@ -2,18 +2,10 @@
 // SAHOO SWEETS - FRONTEND API CLIENT & OFFLINE SAFETY GATEWAY
 // =============================================================================
 
-/**
- * Resolves the backend API base URL cleanly:
- * 1. Checks explicit environment variables: VITE_API_URL, VITE_BACKEND_URL, or VITE_API_BASE_URL
- * 2. In browser on non-localhost (Vercel production/preview): defaults to https://sahoosweets.onrender.com
- * 3. In Vite production build: NEVER points to localhost
- * 4. In local development on localhost/127.0.0.1: defaults to http://localhost:5000
- * 5. Sanitizes and normalizes to guarantee clean /api prefix without double-slashes (//)
- */
 export const getApiBaseUrl = () => {
-  let envUrl = 
-    import.meta.env.VITE_API_URL || 
-    import.meta.env.VITE_BACKEND_URL || 
+  let envUrl =
+    import.meta.env.VITE_API_URL ||
+    import.meta.env.VITE_BACKEND_URL ||
     import.meta.env.VITE_API_BASE_URL;
 
   let base = '';
@@ -21,32 +13,29 @@ export const getApiBaseUrl = () => {
     base = envUrl.trim().replace(/\/+$/, '');
   } else if (typeof window !== 'undefined') {
     const hostname = window.location.hostname;
-    const isLocalhost = hostname === 'localhost' || hostname === '127.0.0.1' || hostname === '[::1]' || hostname.endsWith('.local');
+    const isLocalhost =
+      hostname === 'localhost' ||
+      hostname === '127.0.0.1' ||
+      hostname === '[::1]' ||
+      hostname.endsWith('.local');
     if (!isLocalhost) {
       base = 'https://sahoosweets.onrender.com';
     }
   }
 
-  // Production build safety fallback
   if (!base && import.meta.env.PROD) {
     base = 'https://sahoosweets.onrender.com';
   }
-
-  // Local development fallback
   if (!base) {
     base = 'http://localhost:5000';
   }
 
-  // Normalize: remove any trailing slashes and ensure exactly one /api suffix
   base = base.replace(/\/+$/, '');
   return base.endsWith('/api') ? base : `${base}/api`;
 };
 
 export const API_URL = getApiBaseUrl();
 
-/**
- * Builds an absolute API URL with guaranteed clean path formatting (no double-slashes, proper /api prefix)
- */
 export const buildApiUrl = (endpoint = '') => {
   const base = getApiBaseUrl().replace(/\/+$/, '');
   if (!endpoint) return base;
@@ -54,9 +43,6 @@ export const buildApiUrl = (endpoint = '') => {
   return `${base}${cleanEndpoint}`;
 };
 
-/**
- * Fetch wrapper with at least 65-second timeout to handle Render free-tier cold starts
- */
 export const fetchWithTimeout = async (url, options = {}, timeoutMs = 65000) => {
   const controller = new AbortController();
   const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
@@ -78,7 +64,8 @@ export const fetchWithTimeout = async (url, options = {}, timeoutMs = 65000) => 
       throw timeoutError;
     }
     const netError = new Error(
-      error.message || 'Unable to connect to the Sahoo Sweets backend server. The server may be waking up (up to ~60 seconds on free hosting). Please check your connection and retry.'
+      error.message ||
+        'Unable to connect to the Sahoo Sweets backend server. The server may be waking up (up to ~60 seconds on free hosting). Please check your connection and retry.'
     );
     netError.isNetworkError = true;
     netError.originalError = error;
@@ -86,7 +73,6 @@ export const fetchWithTimeout = async (url, options = {}, timeoutMs = 65000) => 
   }
 };
 
-// In-memory auth header helper
 export const getAuthHeaders = (extra = {}) => {
   const headers = { 'Content-Type': 'application/json', ...extra };
   try {
@@ -98,14 +84,12 @@ export const getAuthHeaders = (extra = {}) => {
   return headers;
 };
 
-// Helper to normalize input identifier
 export const normalizeIdentifier = (input) => {
   if (!input) return '';
   const trimmed = input.trim();
   if (trimmed.includes('@')) {
     return trimmed.toLowerCase();
   }
-  // Strip non-digits
   let clean = trimmed.replace(/[\s\-\(\)]/g, '');
   if (clean.startsWith('+91')) clean = clean.slice(3);
   else if (clean.startsWith('91') && clean.length === 12) clean = clean.slice(2);
@@ -113,7 +97,6 @@ export const normalizeIdentifier = (input) => {
   return clean;
 };
 
-// Auto-detection helper
 export const detectIdentifierType = (input) => {
   if (!input) return 'unknown';
   const trimmed = input.trim();
@@ -126,121 +109,130 @@ export const detectIdentifierType = (input) => {
 };
 
 // =============================================================================
-// AUTH & REAL OTP APIS
-// ZERO-EXPOSURE: OTP is NEVER returned in response JSON or stored in client DOM
+// AUTH & REAL OTP APIS (ZERO OTP EXPOSURE)
 // =============================================================================
-
-/**
- * Request 6-digit OTP delivery to entered Email or Phone
- */
 export const sendOtpApi = async (identifier, type = 'Login', role = 'customer', adminPin = '', extra = {}) => {
   const cleanId = (identifier || '').trim();
-
   try {
-    const response = await fetchWithTimeout(buildApiUrl('/auth/send-otp'), {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ 
-        identifier: cleanId, 
-        type, 
-        role, 
-        adminPin,
-        name: extra?.name || '',
-        email: extra?.email || '',
-        phone: extra?.phone || '',
-        password: extra?.password || ''
-      }),
-    }, 65000);
-
-    const data = await response.json();
-    return data;
+    const response = await fetchWithTimeout(
+      buildApiUrl('/auth/send-otp'),
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          identifier: cleanId,
+          type,
+          role,
+          adminPin,
+          name: extra?.name || '',
+          email: extra?.email || '',
+          phone: extra?.phone || '',
+          password: extra?.password || ''
+        })
+      },
+      65000
+    );
+    return await response.json();
   } catch (error) {
-    console.warn('[API Client] Backend connection issue:', error);
-
     const isProd = typeof window !== 'undefined' && window.location.hostname !== 'localhost' && window.location.hostname !== '127.0.0.1';
     const isTimeout = !!error.isTimeout;
-
-    const errorMessage = isTimeout
-      ? 'The Sahoo Sweets backend server is waking up from sleep mode (Render free-tier cold start, ~30-60s). Please wait a moment and click Retry.'
-      : isProd
-        ? 'Unable to connect to the Sahoo Sweets backend server (sahoosweets.onrender.com). The server may be waking up (up to ~60s on free hosting). Please retry.'
-        : 'Unable to connect to the backend server on port 5000. Please ensure the backend server is running and retry.';
-
     return {
       success: false,
       isNetworkError: true,
       isTimeout,
       canRetry: true,
-      message: errorMessage
+      message: isTimeout
+        ? 'The Sahoo Sweets backend server is waking up from sleep mode (~30-60s). Please wait a moment and click Retry.'
+        : isProd
+          ? 'Unable to connect to the Sahoo Sweets backend server (sahoosweets.onrender.com). Please retry.'
+          : 'Unable to connect to the backend server on port 5000. Please ensure the backend server is running and retry.'
     };
   }
 };
 
-/**
- * Register a new user account with Name, Email, Phone, Password, and Role
- */
+export const loginWithPasswordApi = async ({ identifier, password, role = 'customer', adminPin = '' }) => {
+  try {
+    const response = await fetchWithTimeout(
+      buildApiUrl('/auth/login'),
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ identifier, password, role, adminPin })
+      },
+      65000
+    );
+    return await response.json();
+  } catch (error) {
+    const isProd = typeof window !== 'undefined' && window.location.hostname !== 'localhost' && window.location.hostname !== '127.0.0.1';
+    const isTimeout = !!error.isTimeout;
+    return {
+      success: false,
+      isNetworkError: true,
+      isTimeout,
+      canRetry: true,
+      message: isTimeout
+        ? 'The Sahoo Sweets backend server is waking up (~30-60s). Please wait a moment and retry.'
+        : isProd
+          ? 'Unable to connect to the Sahoo Sweets backend server (sahoosweets.onrender.com). Please retry.'
+          : 'Unable to connect to the backend server on port 5000. Please ensure the backend server is running and retry.'
+    };
+  }
+};
+
 export const registerAccountApi = async (data = {}) => {
   const { name = '', email = '', phone = '', identifier = '', password = '', role = 'customer', adminPin = '' } = data;
   const rawTarget = (identifier || email || phone || '').trim();
   const cleanId = normalizeIdentifier(rawTarget);
 
   try {
-    const response = await fetchWithTimeout(buildApiUrl('/auth/register'), {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        name: name.trim(),
-        email: email.trim(),
-        phone: phone.trim(),
-        identifier: cleanId,
-        password,
-        role,
-        adminPin
-      })
-    }, 65000);
-
-    const result = await response.json();
-    return result;
+    const response = await fetchWithTimeout(
+      buildApiUrl('/auth/register'),
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          name: name.trim(),
+          email: email.trim(),
+          phone: phone.trim(),
+          identifier: cleanId,
+          password,
+          role,
+          adminPin
+        })
+      },
+      65000
+    );
+    return await response.json();
   } catch (error) {
-    console.warn('[API Client] Registration network issue:', error);
-
     const isProd = typeof window !== 'undefined' && window.location.hostname !== 'localhost' && window.location.hostname !== '127.0.0.1';
     const isTimeout = !!error.isTimeout;
-
-    const errorMessage = isTimeout
-      ? 'The Sahoo Sweets backend server is waking up from sleep mode (Render free-tier cold start, ~30-60s). Please wait a moment and retry registration.'
-      : isProd
-        ? 'Unable to connect to the Sahoo Sweets backend server (sahoosweets.onrender.com). The server may be waking up (up to ~60s). Please retry.'
-        : 'Unable to connect to the backend server on port 5000. Please ensure the backend server is running and retry.';
-
     return {
       success: false,
       isNetworkError: true,
       isTimeout,
       canRetry: true,
-      message: errorMessage
+      message: isTimeout
+        ? 'The Sahoo Sweets backend server is waking up (~30-60s). Please wait a moment and retry registration.'
+        : isProd
+          ? 'Unable to connect to the Sahoo Sweets backend server (sahoosweets.onrender.com). Please retry.'
+          : 'Unable to connect to the backend server on port 5000. Please ensure the backend server is running and retry.'
     };
   }
 };
 
-/**
- * Verify 6-digit OTP code
- */
 export const verifyOtpApi = async (identifier, otp) => {
-  const cleanId = (identifier || '').trim();
-  const cleanOtp = (otp || '').trim();
-
   try {
-    const response = await fetchWithTimeout(buildApiUrl('/auth/verify-otp'), {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ identifier: cleanId, otp: cleanOtp }),
-    }, 35000);
-
-    const data = await response.json();
-    return data;
+    const response = await fetchWithTimeout(
+      buildApiUrl('/auth/verify-otp'),
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ identifier: (identifier || '').trim(), otp: (otp || '').trim() })
+      },
+      35000
+    );
+    return await response.json();
   } catch (error) {
-    console.warn('[API Client] Verification network issue:', error);
     return {
       success: false,
       isNetworkError: true,
@@ -253,75 +245,190 @@ export const verifyOtpApi = async (identifier, otp) => {
 
 export const verifyAdminPinApi = async (pin, identifier = '') => {
   try {
-    const response = await fetchWithTimeout(buildApiUrl('/auth/verify-admin-pin'), {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ pin, identifier })
-    }, 30000);
+    const response = await fetchWithTimeout(
+      buildApiUrl('/auth/verify-admin-pin'),
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ pin, identifier })
+      },
+      30000
+    );
     return await response.json();
-  } catch (error) {
-    return {
-      success: false,
-      message: 'Unable to reach backend server to authorize Admin PIN.'
-    };
+  } catch {
+    return { success: false, message: 'Unable to reach backend server to authorize Admin PIN.' };
+  }
+};
+
+export const verifySessionMeApi = async () => {
+  try {
+    const response = await fetchWithTimeout(
+      buildApiUrl('/auth/me'),
+      { headers: getAuthHeaders() },
+      20000
+    );
+    if (response.status === 401) {
+      return { success: false, unauthorized: true };
+    }
+    return await response.json();
+  } catch {
+    return { success: false, isNetworkError: true };
   }
 };
 
 // =============================================================================
-// MENU & INVENTORY APIS
+// OUTLETS, MENU, FUZZY SEARCH & RECOMMENDATIONS APIS
 // =============================================================================
-export const getSweetsMenu = async () => {
+export const fetchOutletsApi = async (q = '') => {
   try {
-    const response = await fetchWithTimeout(buildApiUrl('/menu'), {}, 30000);
+    const qs = q ? `?q=${encodeURIComponent(q)}` : '';
+    const response = await fetchWithTimeout(buildApiUrl(`/outlets${qs}`), {}, 25000);
+    return await response.json();
+  } catch {
+    return { success: false, outlets: [] };
+  }
+};
+
+export const createOutletApi = async (outletData) => {
+  try {
+    const response = await fetchWithTimeout(
+      buildApiUrl('/outlets'),
+      {
+        method: 'POST',
+        headers: getAuthHeaders(),
+        body: JSON.stringify(outletData)
+      },
+      25000
+    );
+    return await response.json();
+  } catch {
+    return { success: false, message: 'Unable to create branch. Server unreachable.' };
+  }
+};
+
+export const getSweetsMenu = async (q = '', outletId = '') => {
+  try {
+    const params = new URLSearchParams();
+    if (q) params.set('q', q);
+    if (outletId) params.set('outletId', outletId);
+    const qs = params.toString() ? `?${params.toString()}` : '';
+    const response = await fetchWithTimeout(buildApiUrl(`/menu${qs}`), {}, 30000);
     const result = await response.json();
     return result.menu || [];
-  } catch (error) {
-    console.warn('[API Client] Menu fetch fallback (using cached/local menu):', error);
+  } catch {
+    return [];
+  }
+};
+
+export const fetchRecommendationsApi = async (userIdentifier = '', outletId = 'outlet-1') => {
+  try {
+    const params = new URLSearchParams();
+    if (userIdentifier) params.set('userIdentifier', userIdentifier);
+    if (outletId) params.set('outletId', outletId);
+    const response = await fetchWithTimeout(buildApiUrl(`/recommendations?${params.toString()}`), {}, 25000);
+    const result = await response.json();
+    return result.recommendations || [];
+  } catch {
     return [];
   }
 };
 
 export const createMenuItemApi = async (itemPayload) => {
   try {
-    const response = await fetchWithTimeout(buildApiUrl('/menu'), {
-      method: 'POST',
-      headers: getAuthHeaders(),
-      body: JSON.stringify(itemPayload)
-    }, 25000);
+    const response = await fetchWithTimeout(
+      buildApiUrl('/menu'),
+      { method: 'POST', headers: getAuthHeaders(), body: JSON.stringify(itemPayload) },
+      25000
+    );
     return await response.json();
-  } catch (error) {
+  } catch {
     return { success: false, message: 'Unable to add menu item. Server unreachable.' };
   }
 };
 
 export const updateMenuItemStockApi = async (id, stockPayload) => {
   try {
-    const response = await fetchWithTimeout(buildApiUrl(`/menu/${id}/stock`), {
-      method: 'PATCH',
-      headers: getAuthHeaders(),
-      body: JSON.stringify(stockPayload)
-    }, 25000);
+    const response = await fetchWithTimeout(
+      buildApiUrl(`/menu/${id}/stock`),
+      { method: 'PATCH', headers: getAuthHeaders(), body: JSON.stringify(stockPayload) },
+      25000
+    );
     return await response.json();
-  } catch (error) {
+  } catch {
     return { success: false, message: 'Unable to update stock. Server unreachable.' };
   }
 };
 
 export const toggleMenuItemStockApi = async (id) => {
   try {
-    const response = await fetchWithTimeout(buildApiUrl(`/menu/${id}/toggle-stock`), {
-      method: 'PATCH',
-      headers: getAuthHeaders()
-    }, 25000);
+    const response = await fetchWithTimeout(
+      buildApiUrl(`/menu/${id}/toggle-stock`),
+      { method: 'PATCH', headers: getAuthHeaders() },
+      25000
+    );
     return await response.json();
-  } catch (error) {
-    console.warn('[API Client] Stock toggle API offline');
+  } catch {
     return { success: false, id, message: 'Server unreachable.' };
   }
 };
 
 // =============================================================================
-// ORDERS & SALES APIS
+// OUTLET-BOUND CART APIS
+// =============================================================================
+export const fetchCartApi = async (userIdentifier) => {
+  try {
+    const response = await fetchWithTimeout(
+      buildApiUrl(`/cart?userIdentifier=${encodeURIComponent(userIdentifier || '')}`),
+      { headers: getAuthHeaders() },
+      20000
+    );
+    return await response.json();
+  } catch {
+    return { success: false };
+  }
+};
+
+export const addCartItemApi = async (userIdentifier, outletId, item) => {
+  try {
+    const response = await fetchWithTimeout(
+      buildApiUrl('/cart/add'),
+      { method: 'POST', headers: getAuthHeaders(), body: JSON.stringify({ userIdentifier, outletId, item }) },
+      20000
+    );
+    return await response.json();
+  } catch {
+    return { success: false };
+  }
+};
+
+export const removeCartItemApi = async (userIdentifier, itemName, delta = -1) => {
+  try {
+    const response = await fetchWithTimeout(
+      buildApiUrl('/cart/remove'),
+      { method: 'POST', headers: getAuthHeaders(), body: JSON.stringify({ userIdentifier, itemName, delta }) },
+      20000
+    );
+    return await response.json();
+  } catch {
+    return { success: false };
+  }
+};
+
+export const clearCartApi = async (userIdentifier) => {
+  try {
+    const response = await fetchWithTimeout(
+      buildApiUrl('/cart/clear'),
+      { method: 'POST', headers: getAuthHeaders(), body: JSON.stringify({ userIdentifier }) },
+      20000
+    );
+    return await response.json();
+  } catch {
+    return { success: false };
+  }
+};
+
+// =============================================================================
+// ORDERS, PAYMENTS & ADMIN ANALYTICS APIS
 // =============================================================================
 export const fetchOrdersApi = async (userIdentifier, role = 'customer') => {
   try {
@@ -332,38 +439,43 @@ export const fetchOrdersApi = async (userIdentifier, role = 'customer') => {
     );
     const data = await response.json();
     return data.orders || [];
-  } catch (error) {
-    console.warn('[API Client] Orders fetch offline');
+  } catch {
     return null;
   }
 };
 
 export const fetchAdminSalesApi = async () => {
   try {
-    const response = await fetchWithTimeout(buildApiUrl('/admin/sales'), {
-      headers: getAuthHeaders()
-    }, 30000);
+    const response = await fetchWithTimeout(buildApiUrl('/admin/sales'), { headers: getAuthHeaders() }, 30000);
     return await response.json();
-  } catch (error) {
+  } catch {
     return { success: false, message: 'Unable to load sales analytics.' };
+  }
+};
+
+export const fetchAdminRatingsApi = async () => {
+  try {
+    const response = await fetchWithTimeout(buildApiUrl('/admin/ratings'), { headers: getAuthHeaders() }, 25000);
+    return await response.json();
+  } catch {
+    return { success: false, ratings: [] };
   }
 };
 
 export const createOrderApi = async (orderData) => {
   try {
-    const response = await fetchWithTimeout(buildApiUrl('/orders'), {
-      method: 'POST',
-      headers: getAuthHeaders(),
-      body: JSON.stringify(orderData)
-    }, 35000);
+    const response = await fetchWithTimeout(
+      buildApiUrl('/orders'),
+      { method: 'POST', headers: getAuthHeaders(), body: JSON.stringify(orderData) },
+      35000
+    );
     return await response.json();
   } catch (error) {
-    console.warn('[API Client] Create order connection issue:', error);
     return {
       success: false,
       isNetworkError: true,
       message: error.isTimeout
-        ? 'The Sahoo Sweets server is waking up. Please click Pay & Place Order again.'
+        ? 'The Sahoo Sweets server is waking up. Please try placing the order again.'
         : 'Unable to connect to server to save your order. Please check your internet and retry.'
     };
   }
@@ -371,11 +483,11 @@ export const createOrderApi = async (orderData) => {
 
 export const initiatePaymentApi = async (payload) => {
   try {
-    const response = await fetchWithTimeout(buildApiUrl('/payments/initiate'), {
-      method: 'POST',
-      headers: getAuthHeaders(),
-      body: JSON.stringify(payload)
-    }, 35000);
+    const response = await fetchWithTimeout(
+      buildApiUrl('/payments/initiate'),
+      { method: 'POST', headers: getAuthHeaders(), body: JSON.stringify(payload) },
+      35000
+    );
     return await response.json();
   } catch (error) {
     return {
@@ -390,9 +502,11 @@ export const initiatePaymentApi = async (payload) => {
 
 export const checkPaymentStatusApi = async (paymentId) => {
   try {
-    const response = await fetchWithTimeout(buildApiUrl(`/payments/${encodeURIComponent(paymentId)}/status`), {
-      headers: getAuthHeaders()
-    }, 20000);
+    const response = await fetchWithTimeout(
+      buildApiUrl(`/payments/${encodeURIComponent(paymentId)}/status`),
+      { headers: getAuthHeaders() },
+      20000
+    );
     return await response.json();
   } catch {
     return { success: false, status: 'UNKNOWN' };
@@ -401,11 +515,11 @@ export const checkPaymentStatusApi = async (paymentId) => {
 
 export const verifyPaymentApi = async (paymentId, transactionRef) => {
   try {
-    const response = await fetchWithTimeout(buildApiUrl(`/payments/${encodeURIComponent(paymentId)}/verify`), {
-      method: 'POST',
-      headers: getAuthHeaders(),
-      body: JSON.stringify({ transactionRef })
-    }, 35000);
+    const response = await fetchWithTimeout(
+      buildApiUrl(`/payments/${encodeURIComponent(paymentId)}/verify`),
+      { method: 'POST', headers: getAuthHeaders(), body: JSON.stringify({ transactionRef }) },
+      35000
+    );
     return await response.json();
   } catch (error) {
     return {
@@ -419,48 +533,45 @@ export const verifyPaymentApi = async (paymentId, transactionRef) => {
 
 export const updateOrderStatusApi = async (orderId, statusIndex, status) => {
   try {
-    const response = await fetchWithTimeout(buildApiUrl(`/orders/${orderId}/status`), {
-      method: 'PATCH',
-      headers: getAuthHeaders(),
-      body: JSON.stringify({ statusIndex, status })
-    }, 25000);
+    const response = await fetchWithTimeout(
+      buildApiUrl(`/orders/${orderId}/status`),
+      { method: 'PATCH', headers: getAuthHeaders(), body: JSON.stringify({ statusIndex, status }) },
+      25000
+    );
     return await response.json();
-  } catch (error) {
-    console.warn('[API Client] Update order status offline');
+  } catch {
     return { success: false, message: 'Failed to update order status on server.' };
   }
 };
 
 export const cancelOrderApi = async (orderId, reason) => {
   try {
-    const response = await fetchWithTimeout(buildApiUrl(`/orders/${orderId}/cancel`), {
-      method: 'POST',
-      headers: getAuthHeaders(),
-      body: JSON.stringify({ reason })
-    }, 25000);
+    const response = await fetchWithTimeout(
+      buildApiUrl(`/orders/${orderId}/cancel`),
+      { method: 'POST', headers: getAuthHeaders(), body: JSON.stringify({ reason }) },
+      25000
+    );
     return await response.json();
-  } catch (error) {
-    console.warn('[API Client] Cancel order offline');
+  } catch {
     return { success: false, message: 'Failed to cancel order on server.' };
   }
 };
 
-export const rateOrderApi = async (orderId, rating, feedback) => {
+export const rateOrderApi = async (orderId, rating, feedback, deliveryRating = rating, tags = []) => {
   try {
-    const response = await fetchWithTimeout(buildApiUrl(`/orders/${orderId}/rate`), {
-      method: 'POST',
-      headers: getAuthHeaders(),
-      body: JSON.stringify({ rating, feedback })
-    }, 25000);
+    const response = await fetchWithTimeout(
+      buildApiUrl(`/orders/${orderId}/rate`),
+      { method: 'POST', headers: getAuthHeaders(), body: JSON.stringify({ rating, deliveryRating, feedback, tags }) },
+      25000
+    );
     return await response.json();
-  } catch (error) {
-    console.warn('[API Client] Rate order offline');
+  } catch {
     return { success: false };
   }
 };
 
 // =============================================================================
-// USER PROFILE & WALLET APIS
+// USER PROFILE, WALLET & NOTIFICATIONS APIS
 // =============================================================================
 export const fetchUserProfileApi = async (identifier) => {
   try {
@@ -471,57 +582,80 @@ export const fetchUserProfileApi = async (identifier) => {
     );
     const data = await response.json();
     return data.profile || null;
-  } catch (error) {
-    console.warn('[API Client] Profile fetch offline');
+  } catch {
     return null;
   }
 };
 
 export const updateUserProfileApi = async (profileData) => {
   try {
-    const response = await fetchWithTimeout(buildApiUrl('/users/profile'), {
-      method: 'PUT',
-      headers: getAuthHeaders(),
-      body: JSON.stringify(profileData)
-    }, 30000);
+    const response = await fetchWithTimeout(
+      buildApiUrl('/users/profile'),
+      { method: 'PUT', headers: getAuthHeaders(), body: JSON.stringify(profileData) },
+      30000
+    );
     return await response.json();
-  } catch (error) {
-    console.warn('[API Client] Profile update offline');
+  } catch {
     return { success: false, message: 'Unable to save profile to server.' };
   }
 };
 
 export const convertRewardsApi = async (identifier, points) => {
   try {
-    const response = await fetchWithTimeout(buildApiUrl('/wallet/convert-rewards'), {
-      method: 'POST',
-      headers: getAuthHeaders(),
-      body: JSON.stringify({ identifier, points })
-    }, 25000);
+    const response = await fetchWithTimeout(
+      buildApiUrl('/wallet/convert-rewards'),
+      { method: 'POST', headers: getAuthHeaders(), body: JSON.stringify({ identifier, points }) },
+      25000
+    );
     return await response.json();
-  } catch (error) {
-    console.warn('[API Client] Convert rewards offline');
+  } catch {
     return { success: false };
   }
 };
 
 export const rechargeWalletApi = async (identifier, amount) => {
   try {
-    const response = await fetchWithTimeout(buildApiUrl('/wallet/recharge'), {
-      method: 'POST',
-      headers: getAuthHeaders(),
-      body: JSON.stringify({ identifier, amount })
-    }, 25000);
+    const response = await fetchWithTimeout(
+      buildApiUrl('/wallet/recharge'),
+      { method: 'POST', headers: getAuthHeaders(), body: JSON.stringify({ identifier, amount }) },
+      25000
+    );
     return await response.json();
-  } catch (error) {
-    console.warn('[API Client] Recharge wallet offline');
+  } catch {
+    return { success: false };
+  }
+};
+
+export const fetchNotificationsApi = async (identifier) => {
+  try {
+    const response = await fetchWithTimeout(
+      buildApiUrl(`/notifications?identifier=${encodeURIComponent(identifier || '')}`),
+      { headers: getAuthHeaders() },
+      20000
+    );
+    const data = await response.json();
+    return data.notifications || [];
+  } catch {
+    return [];
+  }
+};
+
+export const markNotificationReadApi = async (id) => {
+  try {
+    const response = await fetchWithTimeout(
+      buildApiUrl(`/notifications/${encodeURIComponent(id)}/read`),
+      { method: 'PATCH', headers: getAuthHeaders() },
+      15000
+    );
+    return await response.json();
+  } catch {
     return { success: false };
   }
 };
 
 export const checkHealthApi = async () => {
   try {
-    const response = await fetchWithTimeout(buildApiUrl('/health'), {}, 20000);
+    const response = await fetchWithTimeout(buildApiUrl('/health'), {}, 65000);
     return await response.json();
   } catch {
     return { status: 'offline' };

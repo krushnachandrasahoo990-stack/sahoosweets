@@ -18,11 +18,11 @@ const deliveryDetailsSchema = new mongoose.Schema({
   address: { type: String, default: 'Nagapur, Near Punjab National Bank, Gop, Puri' },
   landmark: { type: String, default: '' },
   deliveryInstructions: { type: String, default: '' },
-  deliveryStatus: { type: String, default: 'Order Confirmed' }
+  deliveryStatus: { type: String, default: 'Confirmed' }
 }, { _id: false });
 
 const paymentDetailsSchema = new mongoose.Schema({
-  paymentMethod: { type: String, default: 'COD' }, // 'UPI', 'CARD', 'WALLET', 'NETBANKING', 'COD'
+  paymentMethod: { type: String, default: 'COD' }, // 'QR_CODE', 'UPI', 'COD', 'WALLET_INTERNAL'
   paymentStatus: { type: String, enum: ['Pending', 'Paid', 'Partially Paid', 'Failed', 'Refunded'], default: 'Pending' },
   transactionRef: { type: String, default: '' },
   amount: { type: Number, default: 0 },
@@ -31,6 +31,13 @@ const paymentDetailsSchema = new mongoose.Schema({
 
 const orderSchema = new mongoose.Schema({
   id: { type: String, required: true, unique: true, index: true },
+  outletId: { type: String, default: 'outlet-1', index: true },
+  outletName: { type: String, default: 'Sahoo Sweets' },
+  outletAddress: { type: String, default: 'Nagapur, Near Punjab National Bank, Gop, Puri' },
+  orderFulfillmentType: { type: String, enum: ['Delivery', 'Pickup'], default: 'Delivery' },
+  orderTimingType: { type: String, enum: ['Now', 'Scheduled'], default: 'Now' },
+  scheduledFor: { type: Date, default: null },
+  scheduledSlotLabel: { type: String, default: '' },
   userId: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
   userIdentifier: { type: String, required: true, index: true },
   customerName: { type: String, default: 'Customer' },
@@ -47,9 +54,9 @@ const orderSchema = new mongoose.Schema({
   tip: { type: Number, default: 0 },
   grandTotal: { type: Number, default: 0 },
   total: { type: Number, required: true },
-  status: { type: String, default: 'Order Confirmed' },
-  statusIndex: { type: Number, default: 0 }, // 0 to 4 (-1 if cancelled)
-  steps: { type: [String], default: ["Order Confirmed", "Placed", "Shipped/Preparing", "Out for Delivery", "Delivered"] },
+  status: { type: String, default: 'Confirmed' },
+  statusIndex: { type: Number, default: 0 }, // 0..4 (-1 if Cancelled)
+  steps: { type: [String], default: ['Order Confirmed', 'Placed', 'Preparing', 'Out for Delivery', 'Delivered'] },
   payment: { type: String, default: 'Cash on Delivery (COD)' },
   paymentMethod: { type: String, default: 'COD' },
   paymentDetails: { type: paymentDetailsSchema, default: () => ({}) },
@@ -65,9 +72,16 @@ const orderSchema = new mongoose.Schema({
     avatar: { type: String, default: 'https://images.unsplash.com/photo-1534528741775-53994a69daeb?w=150&auto=format&fit=crop&q=80' },
     badge: { type: String, default: 'Top Rated Valet' }
   },
-  estimatedMinutes: { type: Number, default: 24 },
+  estimatedMinutes: { type: Number, default: 25 },
+  estimatedDeliveryTime: { type: Date, default: () => new Date(Date.now() + 25 * 60 * 1000) },
+  deliveredAt: { type: Date, default: null },
+  deliveryTimeliness: { type: String, enum: ['Pending', 'On Time', 'Delayed'], default: 'Pending' },
+  delayMinutes: { type: Number, default: 0 },
   rating: { type: Number },
-  feedback: { type: String }
+  deliveryRating: { type: Number },
+  feedback: { type: String },
+  ratingTags: { type: [String], default: [] },
+  ratedAt: { type: Date, default: null }
 }, { timestamps: true });
 
 module.exports = mongoose.models.Order || mongoose.model('Order', orderSchema);

@@ -4,7 +4,7 @@ import { X, Star, ThumbsUp, CheckCircle2 } from 'lucide-react';
 interface RatingModalProps {
   order: any;
   onClose: () => void;
-  onSubmit: (orderId: string, rating: number, feedback: string) => void;
+  onSubmit: (orderId: string, rating: number, feedback: string, deliveryRating?: number, tags?: string[]) => void;
 }
 
 export const RatingModal: React.FC<RatingModalProps> = ({ order, onClose, onSubmit }) => {
@@ -32,7 +32,7 @@ export const RatingModal: React.FC<RatingModalProps> = ({ order, onClose, onSubm
   const handleSubmit = () => {
     setSubmitted(true);
     setTimeout(() => {
-      onSubmit(order.id, foodRating, comment);
+      onSubmit(order.id, foodRating, comment, deliveryRating, selectedTags);
       onClose();
     }, 1200);
   };

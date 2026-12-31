@@ -1,6 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import Login from './pages/login';
 import Dashboard from './pages/dashboard';
+import { verifySessionMeApi } from './services/api';
 
 export default function App() {
   const [isAuthenticated, setIsAuthenticated] = useState<boolean>(() => {
@@ -21,16 +22,49 @@ export default function App() {
   });
 
   useEffect(() => {
-    try {
-      const auth = localStorage.getItem('isAuthenticated');
-      const role = localStorage.getItem('userRole');
-      if (auth === 'true') {
-        setIsAuthenticated(true);
-        setUserRole(role === 'admin' ? 'admin' : 'customer');
-      } else {
-        setIsAuthenticated(false);
-      }
-    } catch {}
+    let mounted = true;
+    const auth = localStorage.getItem('isAuthenticated');
+    const token = localStorage.getItem('authToken');
+
+    if (auth !== 'true') {
+      setIsAuthenticated(false);
+      return;
+    }
+
+    if (token) {
+      verifySessionMeApi()
+        .then((res: any) => {
+          if (!mounted) return;
+          if (res?.unauthorized) {
+            // Token explicitly rejected by backend -> clear broken session cleanly
+            try {
+              localStorage.removeItem('isAuthenticated');
+              localStorage.removeItem('userRole');
+              localStorage.removeItem('authToken');
+            } catch {}
+            setIsAuthenticated(false);
+            setUserRole('customer');
+            return;
+          }
+          if (res?.success && res.user) {
+            const verifiedRole = res.sessionRole === 'admin' || res.user.role === 'admin'
+              ? (localStorage.getItem('userRole') === 'customer' ? 'customer' : 'admin')
+              : 'customer';
+            setUserRole(verifiedRole);
+            try {
+              localStorage.setItem('userRole', verifiedRole);
+              if (res.user.identifier) {
+                localStorage.setItem('userPhone', res.user.identifier);
+              }
+            } catch {}
+          }
+        })
+        .catch(() => {});
+    }
+
+    return () => {
+      mounted = false;
+    };
   }, []);
 
   const handleLoginSuccess = (role: 'customer' | 'admin') => {
@@ -68,10 +102,10 @@ export default function App() {
   }
 
   return (
-    <Dashboard 
-      userRole={userRole} 
-      onLogout={handleLogout} 
-      onSwitchRole={userRole === 'admin' ? handleSwitchRole : undefined} 
+    <Dashboard
+      userRole={userRole}
+      onLogout={handleLogout}
+      onSwitchRole={userRole === 'admin' ? handleSwitchRole : undefined}
     />
   );
 }

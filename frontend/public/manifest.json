@@ -1,0 +1,26 @@
+{
+  "name": "Sahoo Sweets — Puri's Authentic Sweets & Snacks",
+  "short_name": "Sahoo Sweets",
+  "description": "Order freshly prepared Odia sweets, Chhena Podo, Rosogola, Bara & tiffin from Sahoo Sweets, Nagapur, Gop, Puri.",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "portrait-primary",
+  "background_color": "#f2c983",
+  "theme_color": "#c2b767",
+  "categories": ["food", "shopping"],
+  "icons": [
+    {
+      "src": "/icon-192.svg",
+      "sizes": "192x192",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "/icon-512.svg",
+      "sizes": "512x512",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

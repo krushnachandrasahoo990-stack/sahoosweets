@@ -3,7 +3,7 @@ import {
   ArrowLeft, User, ShieldCheck, Lock, Eye, EyeOff, 
   AlertCircle, Smartphone, Mail, Sparkles, KeyRound, Loader2, CheckCircle2, RotateCcw 
 } from 'lucide-react';
-import { sendOtpApi, verifyOtpApi, registerAccountApi, checkHealthApi, verifyAdminPinApi } from '../services/api';
+import { sendOtpApi, verifyOtpApi, registerAccountApi, loginWithPasswordApi, checkHealthApi, verifyAdminPinApi } from '../services/api';
 
 interface LoginProps {
   onLoginSuccess: (role: 'customer' | 'admin') => void;
@@ -124,10 +124,49 @@ export default function Login({ onLoginSuccess }: LoginProps) {
     // Admin Access Security PIN Check
     if (loginRole === 'admin') {
       const cleanPin = adminPin.trim();
-      if (!cleanPin || (cleanPin !== '9900' && cleanPin !== '1234')) {
+      if (!cleanPin || cleanPin.length < 4) {
         setLoginError('✕ Invalid Admin Access PIN! Authorized owner PIN required (Default PIN: 9900).');
         return;
       }
+    }
+
+    // If user entered a password, sign in directly with password verification
+    if (loginPassword.trim()) {
+      setIsSendingOtp(true);
+      try {
+        const res = await loginWithPasswordApi({
+          identifier: parsed.normalized,
+          password: loginPassword,
+          role: loginRole,
+          adminPin: adminPin.trim()
+        });
+        if (!res.success) {
+          setLoginError(res.message || 'Invalid login credentials.');
+          setIsSendingOtp(false);
+          return;
+        }
+        const finalRole = res.user?.role || loginRole;
+        const normalizedId = res.user?.normalizedIdentifier || parsed.normalized;
+        try {
+          localStorage.setItem('isAuthenticated', 'true');
+          localStorage.setItem('userPhone', normalizedId);
+          localStorage.setItem('userRole', finalRole);
+          if (res.token) localStorage.setItem('authToken', res.token);
+          if (res.user) {
+            localStorage.setItem('sahooUserProfile', JSON.stringify({
+              name: res.user.name,
+              phone: res.user.phone,
+              email: res.user.email
+            }));
+          }
+        } catch {}
+        onLoginSuccess(finalRole);
+      } catch {
+        setLoginError('Unable to reach server for password login. Please retry or use Email OTP.');
+      } finally {
+        setIsSendingOtp(false);
+      }
+      return;
     }
 
     triggerOtpFlow('Login', loginRole, parsed.normalized, adminPin);
@@ -180,7 +219,7 @@ export default function Login({ onLoginSuccess }: LoginProps) {
     // 4. Strict Admin PIN Validation
     if (signupRole === 'admin') {
       const cleanPin = signupAdminPin.trim();
-      if (!cleanPin || (cleanPin !== '9900' && cleanPin !== '1234')) {
+      if (!cleanPin || cleanPin.length < 4) {
         setSignupError('Invalid Admin Access PIN! Authorized owner PIN required (Default PIN: 9900).');
         return;
       }
@@ -359,12 +398,21 @@ export default function Login({ onLoginSuccess }: LoginProps) {
 
       if (res.success) {
         const finalRole = res.user?.role || (authType === 'Registration' ? signupRole : loginRole);
+        const parsedTarget = parseIdentifier(target);
+        const normalizedId = res.user?.normalizedIdentifier || parsedTarget?.normalized || target;
         try {
           localStorage.setItem('isAuthenticated', 'true');
-          localStorage.setItem('userPhone', target);
+          localStorage.setItem('userPhone', normalizedId);
           localStorage.setItem('userRole', finalRole);
           if (res.token) {
             localStorage.setItem('authToken', res.token);
+          }
+          if (res.user) {
+            localStorage.setItem('sahooUserProfile', JSON.stringify({
+              name: res.user.name,
+              phone: res.user.phone,
+              email: res.user.email
+            }));
           }
         } catch {}
         onLoginSuccess(finalRole);
@@ -791,12 +839,30 @@ export default function Login({ onLoginSuccess }: LoginProps) {
                 {isSendingOtp ? (
                   <>
                     <Loader2 className="w-4 h-4 animate-spin" />
-                    <span>SENDING 6-DIGIT OTP...</span>
+                    <span>{loginPassword.trim() ? 'SIGNING IN...' : 'SENDING 6-DIGIT OTP...'}</span>
                   </>
                 ) : (
-                  <span>SEND 6-DIGIT OTP TO CONTACT ➔</span>
+                  <span>{loginPassword.trim() ? 'SIGN IN WITH PASSWORD ➔' : 'SEND 6-DIGIT OTP TO CONTACT ➔'}</span>
                 )}
               </button>
+
+              {loginPassword.trim() && (
+                <button
+                  type="button"
+                  disabled={isSendingOtp}
+                  onClick={() => {
+                    const parsed = parseIdentifier(loginId);
+                    if (!parsed) {
+                      setLoginError('✕ Please enter a valid Email Address or 10-digit Indian Mobile (+91).');
+                      return;
+                    }
+                    triggerOtpFlow('Login', loginRole, parsed.normalized, adminPin);
+                  }}
+                  className="w-full py-2 border border-amber-400 text-amber-950 font-black text-xs rounded-xl hover:bg-amber-50 transition cursor-pointer"
+                >
+                  Or Sign In via 6-Digit Email OTP Instead
+                </button>
+              )}
 
               <div className="pt-1 text-center">
                 <div className="relative flex py-1 items-center">
@@ -808,7 +874,8 @@ export default function Login({ onLoginSuccess }: LoginProps) {
                 <button
                   type="button"
                   onClick={async () => {
-                    const target = loginId.trim() || (loginRole === 'admin' ? 'admin@sahoosweets.in' : '8763332962');
+                    const parsed = parseIdentifier(loginId.trim());
+                    const target = parsed?.normalized || (loginRole === 'admin' ? 'admin@sahoosweets.in' : '8763332962');
                     if (loginRole === 'admin') {
                       setIsSendingOtp(true);
                       setLoginError('');

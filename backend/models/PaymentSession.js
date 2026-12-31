@@ -2,10 +2,11 @@ const mongoose = require('mongoose');
 
 const paymentSessionSchema = new mongoose.Schema({
   paymentId: { type: String, required: true, unique: true, index: true },
+  outletId: { type: String, default: 'outlet-1' },
   userIdentifier: { type: String, required: true, lowercase: true, trim: true, index: true },
-  paymentMethod: { type: String, required: true }, // 'QR_CODE', 'UPI', 'WALLET', 'NETBANKING'
-  paymentChannel: { type: String, default: '' }, // e.g., 'PhonePe', 'Google Pay (GPay)', 'UPI QR'
-  upiId: { type: String, default: '' },
+  paymentMethod: { type: String, required: true }, // 'QR_CODE', 'UPI', 'COD'
+  paymentChannel: { type: String, default: '' },
+  upiId: { type: String, default: 'paytmqr5o31tt@ptys' },
   qrPayload: { type: String, default: '' },
   amount: { type: Number, required: true, min: 0 },
   status: {
